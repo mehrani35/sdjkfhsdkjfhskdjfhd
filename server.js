@@ -3,7 +3,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -104,8 +104,15 @@ export function secureTokenEqual(actual, expected) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+export function resolveGatewaySecret(env = process.env) {
+  // New name plus backward-compatible aliases for already deployed gateways.
+  return env.I_GATEWAY_SECRET || env.AI_GATEWAY_SECRET || env.APP_ACCESS_TOKEN || '';
+}
+
+function getGatewaySecret() { return resolveGatewaySecret(); }
+
 function isAuthorized(req) {
-  const expected = process.env.APP_ACCESS_TOKEN;
+  const expected = getGatewaySecret();
   if (!expected) return false;
   const match = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
   return Boolean(match && secureTokenEqual(match[1], expected));
@@ -594,7 +601,7 @@ function getHealthView(store, workers) {
     service: 'mehran-ai-builder-railway-gateway',
     version: VERSION,
     status: 'online',
-    configured: configured > 0 && Boolean(process.env.APP_ACCESS_TOKEN),
+    configured: configured > 0 && Boolean(getGatewaySecret()),
     workersConfigured: configured,
     workersTotal: WORKER_DEFINITIONS.length,
     queuedTasks: tasks.filter(task => task.status === 'queued').length,
@@ -721,7 +728,7 @@ if (process.argv[1] && new URL(import.meta.url).pathname === process.argv[1].rep
     const configured = getConfiguredWorkers().filter(worker => worker.apiKey).length;
     console.log(`[gateway] v${VERSION} listening on ${HOST}:${PORT}`);
     console.log(`[gateway] workers configured=${configured}/${WORKER_DEFINITIONS.length}`);
-    console.log(`[gateway] APP_ACCESS_TOKEN=${process.env.APP_ACCESS_TOKEN ? 'configured' : 'missing'}`);
+    console.log(`[gateway] gateway secret=${getGatewaySecret() ? 'configured' : 'missing'}`);
     console.log(`[gateway] DATA_DIR=${DATA_DIR_DEFAULT}; mount a Railway Volume here for persistence.`);
   });
   const shutdown = signal => {

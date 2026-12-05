@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { resolveGatewaySecret } from '../server.js';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import os from 'node:os';
@@ -176,4 +177,10 @@ test('HTTP API reports ten workers, assigns the specialist key, and persists que
   const config = await request('GET', '/api/v1/config', { headers });
   assert.equal(config.data.workersConfigured, 4);
   assert.equal(config.data.workerPoolStrategy, 'specialist-first-elastic-borrowing');
+});
+
+test('gateway secret accepts preferred and backwards-compatible variable names', () => {
+  assert.equal(resolveGatewaySecret({ I_GATEWAY_SECRET: 'new-secret', APP_ACCESS_TOKEN: 'legacy' }), 'new-secret');
+  assert.equal(resolveGatewaySecret({ AI_GATEWAY_SECRET: 'ai-secret' }), 'ai-secret');
+  assert.equal(resolveGatewaySecret({ APP_ACCESS_TOKEN: 'legacy' }), 'legacy');
 });
