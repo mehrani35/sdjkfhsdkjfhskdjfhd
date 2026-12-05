@@ -1,74 +1,12 @@
-# AIGames — Railway AI Gateway (v0.3.1)
+# Mehran AI Builder — Railway Gateway v0.2.0
 
-این سرویس فقط خط تولید هوش مصنوعی است؛ توکن روبیکا، دیتابیس اصلی و پنل مدیریت در آن قرار نمی‌گیرند.
+Railway-hosted Gemini gateway with a ten-worker specialist pool, elastic worker borrowing, failover, and a persistent task queue. See `README-FA.md` for the full deployment guide in Persian.
 
-## پنج عامل
+Quick start:
+1. Deploy this folder from GitHub to Railway.
+2. Set `GEMINI_API_KEY_1` through `GEMINI_API_KEY_10` as available, plus `APP_ACCESS_TOKEN` and `GEMINI_MODEL`.
+3. Attach a Railway Volume at `/data` and set `DATA_DIR=/data` for persistent queue state.
+4. Check `/health` and authenticated `/api/v1/workers`.
+5. Run `npm test` locally before deployment.
 
-| شماره | عامل | متغیر API Key |
-|---:|---|---|
-| 1 | Planner AI | `GEMINI_API_KEY_1` |
-| 2 | Game Designer AI | `GEMINI_API_KEY_2` |
-| 3 | Developer AI | `GEMINI_API_KEY_3` |
-| 4 | Reviewer AI | `GEMINI_API_KEY_4` |
-| 5 | QA Tester AI | `GEMINI_API_KEY_5` |
-
-هر عامل از کلید تخصیص‌داده‌شده خودش استفاده می‌کند. کلیدها در کد، لاگ یا پاسخ API نمایش داده نمی‌شوند. این نگاشت برای جداسازی اعتبارنامه‌ها و حسابداری استفاده است؛ از چند کلید برای دور زدن محدودیت جغرافیایی، سقف مصرف، quota یا شرایط ارائه‌دهنده استفاده نکن. هر کلید باید برای پروژه و منطقه مجاز خودش صادر شده باشد.
-
-قرارداد بازی دستوری سفارشی: `command_dsl_v2`؛ شامل وضعیت پایدار بازیکن/گروه، متغیرهای دلخواه، ورودی متنی/عددی/گزینه‌ای با اعتبارسنجی، شرط‌ها، خرید و خرج امن امتیاز، cooldown، لیدربورد و چالش دونفره است.
-
-مدل پیش‌فرض: `gemini-3.5-flash-lite` (متغیر `GEMINI_MODEL`). نام مدل قابل تغییر است؛ قبل از تغییر، نام و دسترسی مدل را در مستندات Google AI for Developers بررسی کن.
-
-## Deploy روی Railway
-
-1. محتویات همین پوشه `railway/` را در یک repository مستقل Git قرار بده یا با Railway CLI از همین پوشه deploy کن.
-2. اگر از monorepo استفاده می‌کنی، Root Directory سرویس را روی `/railway` تنظیم کن.
-3. این متغیرها را در Railway → Variables تنظیم کن:
-   - `AI_GATEWAY_SECRET`: رشته تصادفی قوی؛ باید دقیقاً با VPS یکسان باشد.
-   - `GEMINI_API_KEY_1` تا `GEMINI_API_KEY_5`: پنج کلید مجاز و فعال.
-   - `GEMINI_MODEL=gemini-3.5-flash-lite`
-   - `MAX_CONCURRENT_BUILDS=2`
-4. Deploy کن و دامنه HTTPS سرویس را بردار.
-5. در VPS، `AI_GATEWAY_URL` را روی دامنه Railway و `AI_GATEWAY_SECRET` را روی همان secret تنظیم کن.
-
-Railway به‌خودی‌خود محدودیت‌های جغرافیایی Google را حذف نمی‌کند. استفاده از Gemini باید با مناطق و شرایط پشتیبانی‌شده توسط Google سازگار باشد. در صورت نبود دسترسی مجاز، باید از provider دیگری استفاده شود؛ چند API key این محدودیت را برطرف نمی‌کند.
-
-## API
-
-`GET /health` وضعیت سرویس، مدل، تعداد کلیدهای تنظیم‌شده و ظرفیت را برمی‌گرداند؛ هیچ secret یا مقدار کلیدی برنمی‌گردد.
-
-`POST /v1/games/generate`
-
-Header:
-
-```http
-x-aigames-secret: THE_SHARED_SECRET
-Content-Type: application/json
-```
-
-Body:
-
-```json
-{
-  "requestId": "job-uuid",
-  "groupId": "rubika-group-id",
-  "groupTitle": "My group",
-  "requesterName": "Group manager",
-  "prompt": "Create a piano note guessing game with four choices and a 30 second round."
-}
-```
-
-برای توسعه بازی موجود، `existingSpec` نیز در body ارسال می‌شود. پاسخ شامل manifest بازی، README، test cases، وضعیت مراحل پنج Agent و تعداد تلاش‌های تعمیر است. اگر پاسخ یک مرحله خراب یا نامعتبر باشد، همان مرحله دوباره اجرا می‌شود؛ اگر پاسخ یک عامل خراب/غیرقابل‌تجزیه باشد، همان مرحله حداکثر ۲ بار تلاش می‌شود؛ اگر manifest نامعتبر یا Reviewer رد کند، فقط مرحله اصلاح تا ۳ نوبت اجرا و سپس Reviewer/QA دوباره اجرا می‌شوند. تلاش‌ها و وضعیت هر مرحله در API پاسخ ثبت می‌شوند.
-
-## تست و اجرای امن
-
-- سرویس هیچ JavaScript یا shell تولیدشده‌ای را اجرا نمی‌کند.
-- خروجی مدل فقط به JSON DSL نسخه ۲ تبدیل و validate می‌شود؛ DSL شامل عملیات ترتیبی، ذخیره وضعیت بازیکن/گروه، ورودی‌های اعتبارسنجی‌شده، شرط و مقایسه، منابع/خرید با خرج اتمیک امتیاز، شانس، cooldown، لیدربورد و چالش است؛ بنابراین طیف گسترده‌ای از بازی‌های متنی را مدل می‌کند.
-- این موتور برای بازی‌های تعاملی داخل چت روبیکا است؛ بازی گرافیکی/سه‌بعدی مستقل یا کد دلخواه سیستم‌عامل اجرا نمی‌کند.
-- تست‌های QA تولیدشده توسط AI صرفاً test plan هستند؛ تست‌های اجرایی واقعی این نسخه توسط validator قطعی روی VPS انجام می‌شوند.
-- سرویس هم‌زمانی درخواست‌ها را محدود می‌کند و در صورت پرشدن ظرفیت، HTTP 429 می‌دهد.
-- درخواست‌ها synchronous هستند؛ اگر pipeline طولانی شد، VPS timeout را با `AI_TIMEOUT_MS` تنظیم کن. برای مقیاس بیشتر در نسخه بعدی باید صف پایدار و worker اضافه شود.
-
-
-## دسترسی Gemini
-
-Gateway درخواست‌ها را به API رسمی Gemini با کلیدهای دارای مجوز و از طریق `GEMINI_API_BASE` ارسال می‌کند. این تنظیم فقط برای endpoint سازگار و مجاز است؛ استفاده از Worker یا پراکسی برای پنهان‌کردن مبدأ و دورزدن محدودیت‌های جغرافیایی/شرایط سرویس پشتیبانی نمی‌شود. اگر Gemini برای حساب یا محل استقرار مجاز نیست، از ارائه‌دهنده‌ای استفاده کن که استفاده از API آن در محل و حساب تو مجاز است.
+The desktop orchestrator must split a large game request into specialist subtasks and submit each task with its `role`. The gateway schedules each submitted subtask; it does not yet split one prompt automatically. Multiple keys from the same Google project do not multiply that project's quota. Real desktop control, Windows client integration, and actual image-generation integration are not included in this gateway package.
