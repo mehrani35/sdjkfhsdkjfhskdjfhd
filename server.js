@@ -3,7 +3,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-const VERSION = '0.3.1';
+const VERSION = '0.3.2';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -12,6 +12,8 @@ const DEFAULT_MODEL = 'gemini-3.8-flash';
 const MAX_BODY_BYTES = 6 * 1024 * 1024;
 const MAX_PROMPT_CHARS = 30_000;
 const MAX_CONTEXT_CHARS = 45_000;
+const MAX_WORKSPACE_CONTEXT_CHARS = 100_000;
+const MAX_DIAGNOSTICS = 120;
 const ACTIVE_TASK_STATES = new Set(['starting', 'in_progress']);
 const FINAL_TASK_STATES = new Set(['completed', 'failed', 'cancelled']);
 const POLL_INTERVAL_MS = Number(process.env.WORKER_POLL_INTERVAL_MS || 5000);
@@ -73,27 +75,34 @@ function json(res, status, value, extraHeaders = {}) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let rejected = false;
     const chunks = [];
     req.on('data', chunk => {
+      if (rejected) return;
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
-        reject(Object.assign(new Error('Request body is too large.'), { statusCode: 413 }));
-        req.destroy();
+        rejected = true;
+        reject(Object.assign(new Error(`Request body exceeded ${MAX_BODY_BYTES} bytes.`), {
+          statusCode: 413, code: 'GATEWAY_REQUEST_TOO_LARGE', receivedBytes: size, maximumBytes: MAX_BODY_BYTES
+        }));
+        // Drain the request so the server can still return a structured JSON error.
+        req.resume();
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (rejected) return;
       if (size === 0) return resolve({});
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('JSON body must be an object.');
         resolve(parsed);
       } catch (error) {
-        reject(Object.assign(new Error(`Invalid JSON body: ${error.message}`), { statusCode: 400 }));
+        reject(Object.assign(new Error(`Invalid JSON body: ${error.message}`), { statusCode: 400, code: 'INVALID_JSON_BODY' }));
       }
     });
-    req.on('error', reject);
+    req.on('error', error => { if (!rejected) reject(error); });
   });
 }
 
@@ -143,7 +152,12 @@ function cleanText(value, label, maxLength, required = false) {
   if (typeof value !== 'string') throw Object.assign(new Error(`${label} must be a string.`), { statusCode: 400 });
   const trimmed = value.trim();
   if (required && !trimmed) throw Object.assign(new Error(`${label} is required.`), { statusCode: 400 });
-  if (trimmed.length > maxLength) throw Object.assign(new Error(`${label} is too long (maximum ${maxLength} characters).`), { statusCode: 413 });
+  if (trimmed.length > maxLength) throw Object.assign(new Error(`${label} is too long (maximum ${maxLength} characters; received ${trimmed.length}).`), {
+    statusCode: 413,
+    code: label === 'projectContext' ? 'PROJECT_CONTEXT_TOO_LONG' : label === 'workspace context' ? 'WORKSPACE_CONTEXT_TOO_LONG' : `${label.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_TOO_LONG`,
+    receivedCharacters: trimmed.length,
+    maximumCharacters: maxLength
+  });
   return trimmed;
 }
 
@@ -272,12 +286,20 @@ function safeError(error) {
 
 async function geminiRequest(pathname, apiKey, { method = 'GET', body, timeoutMs = 120_000 } = {}) {
   if (!apiKey) throw Object.assign(new Error('Worker API key is not configured.'), { statusCode: 503, code: 'WORKER_KEY_MISSING' });
-  const response = await fetch(`${GEMINI_API_BASE}${pathname}`, {
-    method,
-    headers: { 'x-goog-api-key': apiKey, 'content-type': 'application/json', 'api-revision': GEMINI_REVISION },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(timeoutMs)
-  });
+  let response;
+  try {
+    response = await fetch(`${GEMINI_API_BASE}${pathname}`, {
+      method,
+      headers: { 'x-goog-api-key': apiKey, 'content-type': 'application/json', 'api-revision': GEMINI_REVISION },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (cause) {
+    const timedOut = cause?.name === 'TimeoutError' || cause?.name === 'AbortError';
+    throw Object.assign(new Error(timedOut ? `Gemini request timed out after ${timeoutMs} ms.` : `Could not connect to Gemini: ${safeError(cause)}`), {
+      statusCode: 502, code: timedOut ? 'GEMINI_TIMEOUT' : 'GEMINI_NETWORK_ERROR', cause
+    });
+  }
   const raw = await response.text();
   let data;
   try { data = raw ? JSON.parse(raw) : {}; } catch { data = { raw: raw.slice(0, 2000) }; }
@@ -285,16 +307,74 @@ async function geminiRequest(pathname, apiKey, { method = 'GET', body, timeoutMs
     const upstreamMessage = data?.error?.message || data?.message || `Gemini returned HTTP ${response.status}.`;
     const error = new Error(upstreamMessage);
     error.statusCode = response.status === 429 ? 429 : 502;
-    error.code = response.status === 429 ? 'GEMINI_RATE_LIMIT' : response.status === 401 || response.status === 403 ? 'GEMINI_KEY_REJECTED' : 'GEMINI_UPSTREAM_ERROR';
+    const lower = String(upstreamMessage).toLowerCase();
+    error.code = response.status === 429 ? 'GEMINI_RATE_LIMIT'
+      : response.status === 401 || response.status === 403 ? 'GEMINI_KEY_REJECTED'
+      : response.status === 404 || lower.includes('model') && lower.includes('not found') ? 'GEMINI_MODEL_NOT_FOUND'
+      : lower.includes('quota') || lower.includes('billing') ? 'GEMINI_QUOTA_EXHAUSTED'
+      : 'GEMINI_UPSTREAM_ERROR';
     error.upstreamStatus = response.status;
     error.retryAfter = response.headers.get('retry-after') || undefined;
+    error.upstreamMessage = safeError(upstreamMessage);
     throw error;
   }
   return data;
 }
 
 function defaultStore() {
-  return { schemaVersion: 2, tasks: {}, workerStats: {} };
+  return { schemaVersion: 3, tasks: {}, workerStats: {}, workspaces: {}, diagnostics: [] };
+}
+
+function recordDiagnostic(store, entry) {
+  store.state.diagnostics ??= [];
+  const item = {
+    id: entry.id || `diag_${randomUUID()}`,
+    at: entry.at || new Date().toISOString(),
+    level: entry.level || 'error',
+    code: entry.code || 'INTERNAL_ERROR',
+    stage: entry.stage || 'request',
+    status: Number(entry.status || 500),
+    route: String(entry.route || '').slice(0, 160),
+    requestId: entry.requestId || null,
+    taskId: entry.taskId || null,
+    workerId: entry.workerId || null,
+    model: entry.model || null,
+    workspaceId: entry.workspaceId || null,
+    upstreamStatus: entry.upstreamStatus || null,
+    message: safeError(entry.message || 'Unknown error'),
+    hint: String(entry.hint || diagnosticHint(entry.code)).slice(0, 500)
+  };
+  store.state.diagnostics.unshift(item);
+  store.state.diagnostics = store.state.diagnostics.slice(0, MAX_DIAGNOSTICS);
+  return item;
+}
+
+function diagnosticHint(code) {
+  const hints = {
+    GATEWAY_REQUEST_TOO_LARGE: 'The JSON request exceeded Railway Gateway body limit. Split uploads or send a workspace reference instead of embedding all project data.',
+    PROJECT_CONTEXT_TOO_LONG: 'Project context exceeded 45,000 characters. Upload the context once to the shared worker workspace and submit later tasks with workspaceId.',
+    WORKSPACE_CONTEXT_TOO_LONG: 'Workspace context exceeded 100,000 characters. Store large source files locally and upload a compact project summary.',
+    WORKSPACE_NOT_FOUND: 'Sync the project workspace from the Windows client before submitting a worker task.',
+    INVALID_WORKSPACE_ID: 'Use the local project ID as the workspace ID. IDs may contain lowercase letters, digits and hyphens.',
+    WORKER_HANDOFF_TOO_LONG: 'Keep worker handoff notes concise. The current handoff limit is 12,000 characters.',
+    WORKER_WORKSPACE_UNAVAILABLE: 'The shared worker workspace could not be loaded. Re-sync the project workspace from Windows and retry.',
+    UNAUTHORIZED: 'I_GATEWAY_SECRET / APP_ACCESS_TOKEN does not match the client. Update the client secret or Railway variable.',
+    NO_WORKERS_CONFIGURED: 'Add at least one GEMINI_API_KEY_1 ... GEMINI_API_KEY_10 Railway variable.',
+    WORKER_KEY_MISSING: 'The assigned worker API key is missing. Restore the corresponding GEMINI_API_KEY_n variable.',
+    GEMINI_KEY_REJECTED: 'Google rejected this API key. Check that the key is active and its Gemini API project is enabled.',
+    GEMINI_RATE_LIMIT: 'The worker reached a rate limit. Check Google AI Studio usage, billing and rate limits; the key will cool down before retrying.',
+    GEMINI_QUOTA_EXHAUSTED: 'The Gemini project quota or billing allowance is exhausted. Check the Google AI project linked to this key.',
+    GEMINI_NETWORK_ERROR: 'Railway could not reach the Gemini API. Check provider status and retry after a short delay.',
+    GEMINI_UPSTREAM_ERROR: 'Gemini returned an upstream error not covered by a more specific code. Inspect upstreamStatus and message.',
+    GEMINI_INTERACTION_FAILED: 'Gemini accepted the interaction but later marked it failed. Inspect the task output and retry with a smaller phase.',
+    INVALID_JSON_BODY: 'The client sent invalid JSON. Update the Windows client and retry.',
+    GATEWAY_BODY_TOO_LARGE: 'The request body exceeded the Gateway limit. Use a shared workspace reference rather than including the project history in every task.',
+    GEMINI_TIMEOUT: 'Gemini did not respond before the request timeout. The task will retry or fail over where possible.',
+    GEMINI_MODEL_NOT_FOUND: 'The selected model name is unavailable to this API key or API version. Verify GEMINI_MODEL in Railway.',
+    COMPUTER_CONTEXT_TOO_LARGE: 'The retained screenshot conversation is too large. Start a new Computer Use session or reduce screenshot history.',
+    COMPUTER_USE_EMPTY_RESPONSE: 'Gemini returned no Computer Use action. Check model support, access and finish reason.'
+  };
+  return hints[code] || 'Open Railway diagnostics and inspect the requestId, stage and upstreamStatus for the failing request.';
 }
 
 function createPersistentStore(dataDir) {
@@ -307,7 +387,11 @@ function createPersistentStore(dataDir) {
     await mkdir(dataDir, { recursive: true });
     try {
       const parsed = JSON.parse(await readFile(filePath, 'utf8'));
-      if (parsed && parsed.schemaVersion === 2 && parsed.tasks && parsed.workerStats) state = parsed;
+      if (parsed && [2, 3].includes(parsed.schemaVersion) && parsed.tasks && parsed.workerStats) {
+        state = { ...defaultStore(), ...parsed, schemaVersion: 3 };
+        state.workspaces ??= {};
+        state.diagnostics ??= [];
+      }
     } catch (error) {
       if (error.code !== 'ENOENT') console.error(`[gateway] Could not read task store: ${safeError(error)}`);
     }
@@ -391,7 +475,10 @@ function taskPublicView(task) {
     failoverCount: task.failoverCount || 0,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
-    nextPollAt: task.nextPollAt || null
+    nextPollAt: task.nextPollAt || null,
+    workspaceId: task.workspaceId || null,
+    workspaceRevision: task.workspaceRevision || null,
+    lastError: task.lastError || task.lastPollError || null
   };
 }
 
@@ -435,12 +522,18 @@ function normaliseWorkerKeyError(error) {
   return error?.code === 'GEMINI_KEY_REJECTED' || error?.code === 'WORKER_KEY_MISSING';
 }
 
-function createTaskFromBody(body) {
+function createTaskFromBody(body, store) {
   const taskType = body.taskType === 'continue' ? 'continue' : 'plan';
   const prompt = cleanText(body.prompt, 'prompt', MAX_PROMPT_CHARS, true);
+  const workspaceId = body.workspaceId ? cleanText(body.workspaceId, 'workspaceId', 60, true) : '';
+  if (workspaceId && !/^[a-z0-9][a-z0-9-]{0,59}$/.test(workspaceId)) {
+    throw Object.assign(new Error('workspaceId must contain only lowercase letters, digits and hyphens.'), { statusCode: 400, code: 'INVALID_WORKSPACE_ID' });
+  }
+  const workspace = workspaceId ? store.state.workspaces?.[workspaceId] : null;
+  if (workspaceId && !workspace) throw Object.assign(new Error(`Shared worker workspace '${workspaceId}' was not uploaded yet.`), { statusCode: 404, code: 'WORKSPACE_NOT_FOUND' });
   const projectContext = cleanText(body.projectContext, 'projectContext', MAX_CONTEXT_CHARS, false);
-  const mode = normaliseMode(body.mode);
-  const gameLanguage = normaliseLanguage(body.gameLanguage);
+  const mode = normaliseMode(body.mode || workspace?.thinkingMode);
+  const gameLanguage = normaliseLanguage(body.gameLanguage || workspace?.gameLanguage);
   const role = normaliseRole(body.role || body.workerRole, taskType);
   const priority = Number.isFinite(Number(body.priority)) ? Math.max(0, Math.min(10, Math.round(Number(body.priority)))) : 5;
   return {
@@ -448,6 +541,8 @@ function createTaskFromBody(body) {
     taskType,
     prompt,
     projectContext,
+    workspaceId: workspaceId || null,
+    workspaceRevision: workspace?.revision || null,
     mode,
     gameLanguage,
     role,
@@ -460,10 +555,36 @@ function createTaskFromBody(body) {
     model: null,
     outputText: null,
     error: null,
+    lastError: null,
+    lastPollError: null,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     nextPollAt: null
   };
+}
+
+function addWorkerHandoff(store, task, outputText) {
+  if (!task.workspaceId || !outputText) return null;
+  const workspace = store.state.workspaces?.[task.workspaceId];
+  if (!workspace) return null;
+  workspace.handoffs ??= [];
+  const roleTo = task.role === 'planner' ? 'world_builder' : 'generalist';
+  const cleanOutput = String(outputText).replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]').slice(0, 7000);
+  const note = {
+    id: `handoff_${randomUUID()}`,
+    fromWorkerId: Number(task.workerId) || null,
+    fromRole: task.role,
+    toRole: roleTo,
+    title: `Worker ${task.workerId || '?'} completed ${task.role}`.slice(0, 180),
+    body: cleanOutput,
+    taskId: task.id,
+    createdAt: new Date().toISOString()
+  };
+  workspace.handoffs.unshift(note);
+  workspace.handoffs = workspace.handoffs.slice(0, 40);
+  workspace.updatedAt = note.createdAt;
+  workspace.revision = Number(workspace.revision || 0) + 1;
+  return note;
 }
 
 function createScheduler(store, options = {}) {
@@ -483,7 +604,11 @@ function createScheduler(store, options = {}) {
     stats.lastAssignedAt = task.updatedAt;
     await store.save();
 
-    const input = buildTaskInput({ ...task, workerId: worker.id });
+    const workspace = task.workspaceId ? store.state.workspaces?.[task.workspaceId] : null;
+    const projectContext = task.projectContext || workspace?.context || '';
+    const handoffContext = workspace?.handoffs?.length ? `\nRECENT WORKER HANDOFFS (shared team notes):\n${workspace.handoffs.slice(0, 3).map(item => `From Worker ${item.fromWorkerId || 'unknown'} (${item.fromRole || 'worker'}) to ${item.toRole}: ${item.title}\n${String(item.body || '').slice(0, 2200)}`).join('\n\n')}\n` : '';
+    const workspaceContext = workspace ? `WORKSPACE: ${workspace.name || task.workspaceId}\nWORKSPACE REVISION: ${workspace.revision}\nPROJECT SUMMARY: ${workspace.summary || ''}\n` : '';
+    const input = buildTaskInput({ ...task, projectContext: `${workspaceContext}${projectContext}${handoffContext}`, workerId: worker.id });
     try {
       const interaction = await geminiRequest('/interactions', worker.apiKey, {
         method: 'POST', body: { model: worker.model, input, background: true }
@@ -496,10 +621,12 @@ function createScheduler(store, options = {}) {
       task.nextPollAt = new Date(Date.now() + POLL_INTERVAL_MS).toISOString();
       if (task.status === 'completed') {
         task.outputText = interactionText(interaction) || null;
+        addWorkerHandoff(store, task, task.outputText);
         stats.completed = Number(stats.completed || 0) + 1;
       } else if (FINAL_TASK_STATES.has(task.status)) {
         task.error = interaction.error || interaction.errors || 'Gemini marked the interaction as failed.';
         stats.failed = Number(stats.failed || 0) + 1;
+        if (task.status === 'failed') recordDiagnostic(store, { route: 'scheduler startQueuedTask', stage: 'gemini-submit-result', code: 'GEMINI_INTERACTION_FAILED', status: 502, message: safeError(task.error), taskId: task.id, workerId: worker.id, model: worker.model, workspaceId: task.workspaceId });
       }
       stats.lastError = null;
       await store.save();
@@ -529,6 +656,7 @@ function createScheduler(store, options = {}) {
         task.error = safeError(error);
         stats.failed = Number(stats.failed || 0) + 1;
       }
+      recordDiagnostic(store, { route: 'scheduler startQueuedTask', stage: 'gemini-submit', code: error.code || 'GEMINI_UPSTREAM_ERROR', status: error.statusCode || 502, upstreamStatus: error.upstreamStatus, message: safeError(error), taskId: task.id, workerId: worker.id, model: worker.model, workspaceId: task.workspaceId });
       await store.save();
     }
   }
@@ -552,8 +680,13 @@ function createScheduler(store, options = {}) {
       if (FINAL_TASK_STATES.has(task.status)) {
         task.nextPollAt = null;
         const stats = getWorkerStats(store, worker.id);
-        if (task.status === 'completed') stats.completed = Number(stats.completed || 0) + 1;
-        else stats.failed = Number(stats.failed || 0) + 1;
+        if (task.status === 'completed') {
+          stats.completed = Number(stats.completed || 0) + 1;
+          addWorkerHandoff(store, task, task.outputText);
+        } else {
+          stats.failed = Number(stats.failed || 0) + 1;
+          recordDiagnostic(store, { route: 'scheduler pollTask', stage: 'gemini-result', code: 'GEMINI_INTERACTION_FAILED', status: 502, message: safeError(task.error || 'Gemini interaction failed.'), taskId: task.id, workerId: worker.id, model: worker.model, workspaceId: task.workspaceId });
+        }
       } else {
         task.nextPollAt = new Date(Date.now() + POLL_INTERVAL_MS).toISOString();
       }
@@ -566,6 +699,7 @@ function createScheduler(store, options = {}) {
       task.lastPollError = safeError(error);
       task.nextPollAt = new Date(Date.now() + Math.max(10_000, parseRetryAfter(error.retryAfter))).toISOString();
       task.updatedAt = new Date().toISOString();
+      recordDiagnostic(store, { route: 'scheduler pollTask', stage: 'gemini-poll', code: error.code || 'GEMINI_POLL_ERROR', status: error.statusCode || 502, upstreamStatus: error.upstreamStatus, message: safeError(error), taskId: task.id, workerId: worker.id, model: worker.model, workspaceId: task.workspaceId });
       await store.save();
     }
   }
@@ -630,6 +764,76 @@ function createScheduler(store, options = {}) {
   return { pump, start, stop };
 }
 
+function workspacePublicView(workspace, includeContext = false) {
+  if (!workspace) return null;
+  return {
+    id: workspace.id,
+    name: workspace.name,
+    summary: workspace.summary,
+    revision: workspace.revision,
+    gameLanguage: workspace.gameLanguage,
+    thinkingMode: workspace.thinkingMode,
+    contextCharacters: String(workspace.context || '').length,
+    contextHash: workspace.contextHash || null,
+    contextUpdatedAt: workspace.updatedAt,
+    handoffCount: (workspace.handoffs || []).length,
+    recentHandoffs: (workspace.handoffs || []).slice(0, 8).map(item => ({ id: item.id, fromWorkerId: item.fromWorkerId, fromRole: item.fromRole || null, toRole: item.toRole, title: item.title, createdAt: item.createdAt, preview: String(item.body || '').slice(0, 500) })),
+    taskSummary: (workspace.taskSummary || []).slice(0, 100),
+    ...(includeContext ? { context: workspace.context || '' } : {})
+  };
+}
+
+function buildWorkerBoard(store, workspaceId, workers) {
+  const tasks = Object.values(store.state.tasks)
+    .filter(task => !workspaceId || task.workspaceId === workspaceId)
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+    .slice(0, 18)
+    .map(task => ({ ...taskPublicView(task), outputText: task.outputText ? String(task.outputText).slice(0, 1100) : null }));
+  const workerViews = workerPublicViews(store, workers);
+  const recentErrors = (store.state.diagnostics || [])
+    .filter(item => item.level === 'error' && (!workspaceId || item.workspaceId === workspaceId))
+    .slice(0, 20);
+  return {
+    ok: true,
+    workspace: workspaceId ? workspacePublicView(store.state.workspaces?.[workspaceId]) : null,
+    handoffs: workspaceId ? (store.state.workspaces?.[workspaceId]?.handoffs || []).slice(0, 8).map(item => ({ ...item, body: String(item.body || '').slice(0, 900) })) : [],
+    workers: workerViews.map(worker => ({
+      ...worker,
+      tasks: tasks.filter(task => task.workerId === worker.id).slice(0, 8)
+    })),
+    tasks,
+    recentErrors,
+    totals: {
+      configured: workerViews.filter(worker => worker.keyConfigured).length,
+      ready: workerViews.filter(worker => worker.status === 'ready').length,
+      busy: workerViews.filter(worker => worker.status === 'busy').length,
+      queued: tasks.filter(task => task.status === 'queued').length,
+      active: tasks.filter(task => ACTIVE_TASK_STATES.has(task.status)).length,
+      failed: tasks.filter(task => task.status === 'failed').length
+    }
+  };
+}
+
+function diagnosticsSummary(store) {
+  const diagnostics = store.state.diagnostics || [];
+  const byCode = {};
+  const byStage = {};
+  const byStatus = {};
+  for (const item of diagnostics) {
+    byCode[item.code] = (byCode[item.code] || 0) + 1;
+    byStage[item.stage] = (byStage[item.stage] || 0) + 1;
+    byStatus[String(item.status)] = (byStatus[String(item.status)] || 0) + 1;
+  }
+  return {
+    totalStored: diagnostics.length,
+    lastErrorAt: diagnostics.find(item => item.level === 'error')?.at || null,
+    byCode,
+    byStage,
+    byStatus,
+    recent: diagnostics.slice(0, 50)
+  };
+}
+
 function getHealthView(store, workers) {
   const configured = workers.filter(worker => worker.apiKey).length;
   const tasks = Object.values(store.state.tasks);
@@ -644,7 +848,9 @@ function getHealthView(store, workers) {
     queuedTasks: tasks.filter(task => task.status === 'queued').length,
     activeTasks: tasks.filter(task => ACTIVE_TASK_STATES.has(task.status)).length,
     model: process.env.GEMINI_MODEL || DEFAULT_MODEL,
-    uptimeSeconds: Math.floor(process.uptime())
+    uptimeSeconds: Math.floor(process.uptime()),
+    diagnosticsStored: (store.state.diagnostics || []).length,
+    lastGatewayErrorAt: (store.state.diagnostics || []).find(item => item.level === 'error')?.at || null
   };
 }
 
@@ -656,6 +862,9 @@ export function createAppServer(options = {}) {
   const server = http.createServer(async (req, res) => {
     applyCors(req, res);
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    req.gatewayRequestId = randomUUID();
+    req.gatewayStage = 'routing';
+    res.setHeader('x-request-id', req.gatewayRequestId);
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
     await ready;
 
@@ -686,7 +895,10 @@ export function createAppServer(options = {}) {
           backgroundTasks: true,
           persistentQueue: true,
           computerUse: true,
-          computerModel: process.env.GEMINI_COMPUTER_MODEL || process.env.GEMINI_MODEL || DEFAULT_MODEL
+          computerModel: process.env.GEMINI_COMPUTER_MODEL || process.env.GEMINI_MODEL || DEFAULT_MODEL,
+          workerWorkspaceBridge: true,
+          structuredDiagnostics: true,
+          workspaceContextLimit: MAX_WORKSPACE_CONTEXT_CHARS,
         });
         return;
       }
@@ -711,7 +923,109 @@ export function createAppServer(options = {}) {
         return;
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/v1/diagnostics') {
+        const workers = getConfiguredWorkers();
+        json(res, 200, {
+          ok: true,
+          service: 'mehran-ai-builder-railway-gateway',
+          version: VERSION,
+          checkedAt: new Date().toISOString(),
+          health: getHealthView(store, workers),
+          summary: diagnosticsSummary(store),
+          workerBoard: buildWorkerBoard(store, null, workers)
+        });
+        return;
+      }
+
+      const workspaceMatch = /^\/api\/v1\/workspaces\/([a-z0-9][a-z0-9-]{0,59})(?:\/(board|tasks|handoffs))?$/.exec(url.pathname);
+      if (workspaceMatch) {
+        const workspaceId = decodeURIComponent(workspaceMatch[1]);
+        const child = workspaceMatch[2] || '';
+        if (!child && req.method === 'PUT') {
+          req.gatewayStage = 'workspace-upload';
+          const body = await readBody(req);
+          const context = cleanText(body.context, 'workspace context', MAX_WORKSPACE_CONTEXT_CHARS, false);
+          const previous = store.state.workspaces[workspaceId];
+          const workspace = {
+            id: workspaceId,
+            name: cleanText(body.name || previous?.name || workspaceId, 'workspace name', 200, true),
+            summary: cleanText(body.summary || '', 'workspace summary', 5000, false),
+            projectPrompt: cleanText(body.projectPrompt || '', 'project prompt', MAX_PROMPT_CHARS, false),
+            context,
+            gameLanguage: normaliseLanguage(body.gameLanguage || previous?.gameLanguage),
+            thinkingMode: normaliseMode(body.thinkingMode || previous?.thinkingMode),
+            taskSummary: Array.isArray(body.tasks) ? body.tasks.slice(0, 100).map(task => ({ title: String(task?.title || '').slice(0, 240), status: String(task?.status || 'pending').slice(0, 30) })) : (previous?.taskSummary || []),
+            handoffs: previous?.handoffs || [],
+            revision: Number(previous?.revision || 0) + 1,
+            contextHash: createHash('sha256').update(context).digest('hex').slice(0, 16),
+            updatedAt: new Date().toISOString()
+          };
+          store.state.workspaces[workspaceId] = workspace;
+          await store.save();
+          json(res, 200, { ok: true, workspace: workspacePublicView(workspace), message: 'Shared worker workspace synchronized.' });
+          return;
+        }
+        if (!child && req.method === 'GET') {
+          const workspace = store.state.workspaces[workspaceId];
+          if (!workspace) { json(res, 404, { ok: false, error: 'WORKSPACE_NOT_FOUND', message: 'Worker workspace not found.' }); return; }
+          json(res, 200, { ok: true, workspace: workspacePublicView(workspace, url.searchParams.get('includeContext') === '1') });
+          return;
+        }
+        if (child === 'board' && req.method === 'GET') {
+          if (!store.state.workspaces[workspaceId]) { json(res, 404, { ok: false, error: 'WORKSPACE_NOT_FOUND', message: 'Worker workspace not found.' }); return; }
+          json(res, 200, buildWorkerBoard(store, workspaceId, getConfiguredWorkers()));
+          return;
+        }
+        if (child === 'tasks' && req.method === 'POST') {
+          req.gatewayStage = 'workspace-task-submit';
+          const body = await readBody(req);
+          const workers = getConfiguredWorkers();
+          if (!workers.some(worker => worker.apiKey)) {
+            const item = recordDiagnostic(store, { requestId: req.gatewayRequestId, route: `${req.method} ${url.pathname}`, stage: 'worker-dispatch', code: 'NO_WORKERS_CONFIGURED', status: 503, message: 'No Gemini worker API keys are configured.', workspaceId });
+            await store.save();
+            json(res, 503, { ok: false, error: 'NO_WORKERS_CONFIGURED', code: 'NO_WORKERS_CONFIGURED', message: 'No Gemini worker API keys are configured.', requestId: req.gatewayRequestId, stage: 'worker-dispatch', hint: item.hint });
+            return;
+          }
+          const task = createTaskFromBody({ ...body, workspaceId }, store);
+          store.state.tasks[task.id] = task;
+          await store.save();
+          if (options.startScheduler !== false) void scheduler.pump();
+          json(res, 202, { ok: true, taskId: task.id, status: task.status, role: task.role, workspaceId, workspaceRevision: task.workspaceRevision, message: 'Task queued in the shared worker workspace.', createdAt: task.createdAt });
+          return;
+        }
+        if (child === 'handoffs' && req.method === 'POST') {
+          req.gatewayStage = 'worker-handoff';
+          const body = await readBody(req);
+          const workspace = store.state.workspaces[workspaceId];
+          if (!workspace) { json(res, 404, { ok: false, error: 'WORKSPACE_NOT_FOUND', message: 'Worker workspace not found.' }); return; }
+          const note = {
+            id: `handoff_${randomUUID()}`,
+            fromWorkerId: Number(body.fromWorkerId) || null,
+            fromRole: cleanText(body.fromRole || 'generalist', 'handoff source role', 40, false),
+            toRole: normaliseRole(body.toRole || 'generalist'),
+            title: cleanText(body.title || 'Worker handoff', 'handoff title', 180, true),
+            body: cleanText(body.body, 'handoff body', 12000, true),
+            createdAt: new Date().toISOString()
+          };
+          workspace.handoffs ??= [];
+          workspace.handoffs.unshift(note);
+          workspace.handoffs = workspace.handoffs.slice(0, 80);
+          workspace.updatedAt = new Date().toISOString();
+          await store.save();
+          json(res, 201, { ok: true, handoff: note, workspace: workspacePublicView(workspace) });
+          return;
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/workers/board') {
+        const workspaceId = url.searchParams.get('workspaceId') || null;
+        if (workspaceId && !store.state.workspaces[workspaceId]) { json(res, 404, { ok: false, error: 'WORKSPACE_NOT_FOUND', message: 'Worker workspace not found.' }); return; }
+        json(res, 200, buildWorkerBoard(store, workspaceId, getConfiguredWorkers()));
+        return;
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/v1/computer/step') {
+        req.gatewayStage = 'computer-use';
         const body = await readBody(req);
         if (!Array.isArray(body.contents) || body.contents.length < 1 || body.contents.length > 32) {
           json(res, 400, { ok: false, error: 'INVALID_COMPUTER_CONTENTS', message: 'Computer Use contents must be an array with 1 to 32 entries.' });
@@ -719,13 +1033,11 @@ export function createAppServer(options = {}) {
         }
         const contentsBytes = Buffer.byteLength(JSON.stringify(body.contents));
         if (contentsBytes > 5 * 1024 * 1024) {
-          json(res, 413, { ok: false, error: 'COMPUTER_CONTEXT_TOO_LARGE', message: 'Computer Use conversation is too large. Start a fresh session or reduce retained screenshots.' });
-          return;
+          throw Object.assign(new Error('Computer Use conversation is too large. Start a fresh session or reduce retained screenshots.'), { statusCode: 413, code: 'COMPUTER_CONTEXT_TOO_LARGE', receivedBytes: contentsBytes, maximumBytes: 5 * 1024 * 1024 });
         }
         const workers = computerWorkerOrder(getConfiguredWorkers());
         if (!workers.length) {
-          json(res, 503, { ok: false, error: 'NO_WORKERS_CONFIGURED', message: 'Set at least GEMINI_API_KEY_10 or another GEMINI_API_KEY_n in Railway Variables.' });
-          return;
+          throw Object.assign(new Error('Set at least one GEMINI_API_KEY_n in Railway Variables.'), { statusCode: 503, code: 'NO_WORKERS_CONFIGURED' });
         }
         const mode = normaliseMode(body.mode);
         let lastError = null;
@@ -742,6 +1054,8 @@ export function createAppServer(options = {}) {
             chosen = { workerId: worker.id, workerLabel: worker.label, model };
             break;
           } catch (error) {
+            error.workerId = worker.id;
+            error.model = model;
             lastError = error;
             const retryable = [429, 502, 503, 504].includes(error.statusCode) || error.code === 'GEMINI_KEY_REJECTED';
             if (!retryable) throw error;
@@ -749,6 +1063,10 @@ export function createAppServer(options = {}) {
         }
         if (!result || !chosen) throw lastError || new Error('No configured worker could serve the Computer Use step.');
         const candidate = extractComputerCandidate(result);
+        if (!candidate.functionCalls?.length && !candidate.text) {
+          recordDiagnostic(store, { requestId: req.gatewayRequestId, route: 'POST /api/v1/computer/step', stage: 'computer-use-response', code: 'COMPUTER_USE_EMPTY_RESPONSE', status: 502, message: `Gemini returned no action. finishReason=${candidate.finishReason || 'unknown'}.`, workerId: chosen.workerId, model: chosen.model });
+          await store.save();
+        }
         json(res, 200, {
           ok: true,
           ...chosen,
@@ -761,13 +1079,16 @@ export function createAppServer(options = {}) {
       }
 
       if (req.method === 'POST' && url.pathname === '/api/v1/tasks') {
+        req.gatewayStage = 'task-submit';
         const body = await readBody(req);
         const workers = getConfiguredWorkers();
         if (!workers.some(worker => worker.apiKey)) {
-          json(res, 503, { ok: false, error: 'NO_WORKERS_CONFIGURED', message: 'Set at least GEMINI_API_KEY_1 in Railway Variables.' });
+          const item = recordDiagnostic(store, { requestId: req.gatewayRequestId, route: `${req.method} ${url.pathname}`, stage: 'worker-dispatch', code: 'NO_WORKERS_CONFIGURED', status: 503, message: 'No Gemini worker API keys are configured.' });
+          await store.save();
+          json(res, 503, { ok: false, error: 'NO_WORKERS_CONFIGURED', code: 'NO_WORKERS_CONFIGURED', message: 'Set at least one GEMINI_API_KEY_n in Railway Variables.', requestId: req.gatewayRequestId, stage: 'worker-dispatch', hint: item.hint });
           return;
         }
-        const task = createTaskFromBody(body);
+        const task = createTaskFromBody(body, store);
         store.state.tasks[task.id] = task;
         await store.save();
         if (options.startScheduler !== false) void scheduler.pump();
@@ -794,14 +1115,37 @@ export function createAppServer(options = {}) {
       json(res, 404, { ok: false, error: 'NOT_FOUND', message: 'Route not found.' });
     } catch (error) {
       const status = Number.isInteger(error.statusCode) ? error.statusCode : 500;
+      const code = error.code || (status === 413 ? 'REQUEST_TOO_LARGE' : status >= 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR');
+      const message = safeError(error);
+      const diagnostic = recordDiagnostic(store, {
+        requestId: req.gatewayRequestId,
+        route: `${req.method} ${url.pathname}`,
+        stage: req.gatewayStage || 'request',
+        code,
+        status,
+        upstreamStatus: error.upstreamStatus,
+        message,
+        taskId: error.taskId || null,
+        workspaceId: error.workspaceId || url.pathname.match(/^\/api\/v1\/workspaces\/([a-z0-9-]+)/)?.[1] || null,
+        workerId: error.workerId || null,
+        model: error.model || null,
+        hint: diagnosticHint(code)
+      });
+      await store.save().catch(saveError => console.error(`[gateway] diagnostics save failed: ${safeError(saveError)}`));
       const headers = error.retryAfter ? { 'retry-after': error.retryAfter } : {};
       json(res, status, {
         ok: false,
-        error: error.code || 'INTERNAL_ERROR',
-        message: status >= 500 && !error.code ? 'Internal server error.' : safeError(error),
-        ...(error.upstreamStatus ? { upstreamStatus: error.upstreamStatus } : {})
+        error: code,
+        code,
+        message,
+        requestId: req.gatewayRequestId,
+        stage: req.gatewayStage || 'request',
+        hint: diagnostic.hint,
+        ...(error.upstreamStatus ? { upstreamStatus: error.upstreamStatus } : {}),
+        ...(error.receivedCharacters !== undefined ? { receivedCharacters: error.receivedCharacters, maximumCharacters: error.maximumCharacters } : {}),
+        ...(error.receivedBytes !== undefined ? { receivedBytes: error.receivedBytes, maximumBytes: error.maximumBytes } : {})
       }, headers);
-      if (status >= 500) console.error(`[gateway] ${error.code || 'INTERNAL_ERROR'}: ${safeError(error)}`);
+      if (status >= 500) console.error(`[gateway] requestId=${req.gatewayRequestId} stage=${req.gatewayStage} code=${code} status=${status}: ${message}`);
     }
   });
   server.gateway = { store, scheduler, ready };
@@ -815,6 +1159,7 @@ if (process.argv[1] && new URL(import.meta.url).pathname === process.argv[1].rep
   server.listen(PORT, HOST, () => {
     const configured = getConfiguredWorkers().filter(worker => worker.apiKey).length;
     console.log(`[gateway] v${VERSION} listening on ${HOST}:${PORT}`);
+    console.log(`[gateway] workspace bridge + structured diagnostics enabled`);
     console.log(`[gateway] workers configured=${configured}/${WORKER_DEFINITIONS.length}`);
     console.log(`[gateway] gateway secret=${getGatewaySecret() ? 'configured' : 'missing'}`);
     console.log(`[gateway] DATA_DIR=${DATA_DIR_DEFAULT}; mount a Railway Volume here for persistence.`);

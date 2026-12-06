@@ -254,3 +254,135 @@ test('Computer Use endpoint sends the screen context to the reserve Worker 10 an
   assert.equal(capturedRequest.generationConfig.thinkingConfig.thinkingLevel, 'HIGH');
   assert.equal(capturedRequest.contents[0].parts[1].inlineData.data, 'AA==');
 });
+
+test('shared worker workspace synchronizes project context, tasks, handoffs and exposes a compact team board', async t => {
+  restoreEnv();
+  process.env.I_GATEWAY_SECRET = 'workspace-test-secret';
+  for (let i = 1; i <= 10; i++) process.env[`GEMINI_API_KEY_${i}`] = `workspace-worker-key-${i}`;
+  process.env.GEMINI_MODEL = 'gemini-workspace-test';
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mehran-worker-workspace-'));
+  t.after(async () => { await rm(dataDir, { recursive: true, force: true }); restoreEnv(); });
+
+  const originalFetch = globalThis.fetch;
+  const capturedInputs = [];
+  let callNumber = 0;
+  globalThis.fetch = async (url, options = {}) => {
+    assert.match(String(url), /generativelanguage\.googleapis\.com/);
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      capturedInputs.push({ key: options.headers['x-goog-api-key'], input: body.input });
+      callNumber += 1;
+      return new Response(JSON.stringify({ id: `workspace_interaction_${callNumber}`, status: 'in_progress', model: body.model }), { status: 200 });
+    }
+    const id = decodeURIComponent(String(url).split('/').at(-1));
+    return new Response(JSON.stringify({
+      id, status: 'completed', model: 'gemini-workspace-test',
+      steps: [{ type: 'model_output', content: [{ type: 'text', text: `Worker completed deliverable ${id}. Shared output for the next specialist.` }] }]
+    }), { status: 200 });
+  };
+
+  const server = createAppServer({ dataDir, startScheduler: false, maxConcurrency: 1 });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); globalThis.fetch = originalFetch; });
+  const port = server.address().port;
+  const request = (method, urlPath, { headers = {}, body } = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, method, path: urlPath, headers: {
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers
+    } }, res => {
+      let raw = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => raw += chunk);
+      res.on('end', () => resolve({ status: res.statusCode, data: JSON.parse(raw) }));
+    });
+    req.on('error', reject);
+    if (body !== undefined) req.write(JSON.stringify(body));
+    req.end();
+  });
+  const headers = { authorization: 'Bearer workspace-test-secret' };
+
+  const config = await request('GET', '/api/v1/config', { headers });
+  assert.equal(config.data.workerWorkspaceBridge, true);
+  assert.equal(config.data.structuredDiagnostics, true);
+  assert.equal(config.data.workspaceContextLimit, 100000);
+
+  const upload = await request('PUT', '/api/v1/workspaces/skybound-crystal-quest', {
+    headers,
+    body: {
+      name: 'Skybound: Crystal Quest',
+      summary: 'Four area fantasy adventure with crystals, quests and upgrades.',
+      projectPrompt: 'Build a polished adventure simulator.',
+      context: 'WORLD ARCHITECTURE: central hub, Emerald Island, Ember Island, Frost Island. Keep every model under Workspace.SkyboundWorld.',
+      gameLanguage: 'en', thinkingMode: 'deep',
+      tasks: [{ title: 'Build island geometry', status: 'pending' }, { title: 'Create crystal mechanics', status: 'pending' }]
+    }
+  });
+  assert.equal(upload.status, 200);
+  assert.equal(upload.data.workspace.revision, 1);
+  assert.equal(upload.data.workspace.contextCharacters > 40, true);
+
+  const firstTask = await request('POST', '/api/v1/workspaces/skybound-crystal-quest/tasks', {
+    headers,
+    body: { role: 'world_builder', prompt: 'Build the central hub and island geometry.', priority: 8 }
+  });
+  assert.equal(firstTask.status, 202);
+  assert.equal(firstTask.data.workspaceId, 'skybound-crystal-quest');
+  assert.equal(firstTask.data.workspaceRevision, 1);
+
+  await server.gateway.scheduler.pump();
+  assert.equal(capturedInputs.length, 1);
+  assert.equal(capturedInputs[0].key, 'workspace-worker-key-2');
+  assert.match(capturedInputs[0].input, /WORLD ARCHITECTURE/);
+  const taskRecord = server.gateway.store.state.tasks[firstTask.data.taskId];
+  taskRecord.nextPollAt = new Date(Date.now() - 1000).toISOString();
+  await server.gateway.scheduler.pump();
+  assert.equal(taskRecord.status, 'completed');
+  assert.equal(server.gateway.store.state.workspaces['skybound-crystal-quest'].handoffs.length, 1);
+
+  const secondTask = await request('POST', '/api/v1/workspaces/skybound-crystal-quest/tasks', {
+    headers,
+    body: { role: 'programmer', prompt: 'Implement the first world service using the worker handoff.', priority: 7 }
+  });
+  assert.equal(secondTask.status, 202);
+  await server.gateway.scheduler.pump();
+  assert.match(capturedInputs[1].input, /RECENT WORKER HANDOFFS/);
+  assert.match(capturedInputs[1].input, /Worker completed deliverable/);
+
+  const board = await request('GET', '/api/v1/workspaces/skybound-crystal-quest/board', { headers });
+  assert.equal(board.status, 200);
+  assert.equal(board.data.workspace.name, 'Skybound: Crystal Quest');
+  assert.equal(board.data.tasks.length, 2);
+  assert.equal(board.data.handoffs.length, 1);
+  assert.equal(board.data.workers.length, 10);
+  assert.equal(board.data.workers[1].tasks.length, 1);
+});
+
+test('oversized workspace context returns a structured 413 diagnostic with recovery hint', async t => {
+  restoreEnv();
+  process.env.I_GATEWAY_SECRET = 'diagnostics-test-secret';
+  process.env.GEMINI_API_KEY_1 = 'diagnostics-worker-key';
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mehran-gateway-diagnostics-'));
+  t.after(async () => { await rm(dataDir, { recursive: true, force: true }); restoreEnv(); });
+  const server = createAppServer({ dataDir, startScheduler: false });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); });
+  const port = server.address().port;
+  const request = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, method, path: urlPath, headers: { authorization: 'Bearer diagnostics-test-secret', 'content-type': 'application/json' } }, res => {
+      let raw = ''; res.setEncoding('utf8'); res.on('data', chunk => raw += chunk); res.on('end', () => resolve({ status: res.statusCode, data: JSON.parse(raw) }));
+    });
+    req.on('error', reject); req.end(JSON.stringify(body));
+  });
+  const rejected = await request('PUT', '/api/v1/workspaces/test-workspace', { name: 'Oversized', context: 'X'.repeat(100001) });
+  assert.equal(rejected.status, 413);
+  assert.equal(rejected.data.code, 'WORKSPACE_CONTEXT_TOO_LONG');
+  assert.equal(rejected.data.stage, 'workspace-upload');
+  assert.ok(rejected.data.requestId);
+  assert.match(rejected.data.hint, /store large source files locally/i);
+  const diagnostics = await new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port, path: '/api/v1/diagnostics', headers: { authorization: 'Bearer diagnostics-test-secret' } }, res => {
+      let raw = ''; res.setEncoding('utf8'); res.on('data', chunk => raw += chunk); res.on('end', () => resolve(JSON.parse(raw)));
+    }).on('error', reject);
+  });
+  assert.equal(diagnostics.summary.byCode.WORKSPACE_CONTEXT_TOO_LONG, 1);
+  assert.equal(diagnostics.summary.recent[0].requestId, rejected.data.requestId);
+});
