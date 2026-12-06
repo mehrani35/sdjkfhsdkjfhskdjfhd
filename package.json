@@ -1,6 +1,6 @@
 {
   "name": "mehran-ai-builder-railway-gateway",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Railway-hosted Gemini gateway for Mehran AI Builder",

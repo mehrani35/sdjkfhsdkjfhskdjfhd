@@ -1,10 +1,10 @@
-# Mehran AI Builder — Railway Gateway v0.3.0
+# Mehran AI Builder — Railway Gateway v0.3.1
 
 Railway-hosted Gemini gateway with ten specialist API key slots and a new authenticated Computer Use step endpoint for the Windows desktop agent.
 
 ## Required upgrade for autonomous Studio control
 
-The Windows v0.3.0 client requires `POST /api/v1/computer/step` and `/api/v1/config` → `computerUse: true`. Those features are not present in the 0.2.x Gateway. Deploy this v0.3.0 package before starting the desktop agent.
+The Windows v0.3.1 client requires `POST /api/v1/computer/step` and `/api/v1/config` → `computerUse: true`. Those features are not present in the 0.2.x Gateway. Deploy this v0.3.1 package before starting the desktop agent.
 
 ## Variables
 

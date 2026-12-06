@@ -194,7 +194,7 @@ test('Computer Use request targets the Windows desktop with prompt-injection det
   assert.equal(request.tools[0].computer_use.environment, 'ENVIRONMENT_DESKTOP');
   assert.equal(request.tools[0].computer_use.enable_prompt_injection_detection, true);
   assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, 'HIGH');
-  assert.equal(request.generationConfig.maxOutputTokens, 4096);
+  assert.equal(request.generationConfig.maxOutputTokens, 8192);
   assert.equal(request.contents[0].parts[1].inlineData.mimeType, 'image/jpeg');
 });
 

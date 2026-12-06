@@ -3,7 +3,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -185,7 +185,7 @@ export function buildComputerUseRequest(contents, mode = 'deep') {
     }],
     generationConfig: {
       thinkingConfig: { thinkingLevel },
-      maxOutputTokens: 4096
+      maxOutputTokens: 8192
     }
   };
 }
