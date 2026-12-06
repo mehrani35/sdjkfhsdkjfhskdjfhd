@@ -1,27 +1,32 @@
-# Mehran AI Builder — Railway Gateway v0.3.1
+# Mehran AI Builder — Railway Gateway v0.3.3
 
-دروازه Gemini روی Railway با ۱۰ کلید شماره‌دار، صف تخصصی، تخصیص انعطاف‌پذیر و endpoint جدید Computer Use برای عامل دسکتاپ Windows.
+Gateway هوش مصنوعی روی Railway برای تیم ۱۰ کارگر Gemini. این نسخه ارکستراسیون واقعی یک Team Run را اضافه می‌کند: هر تسک تخصصی به کلید شماره‌دار خودش متصل می‌شود، ده تسک مستقل به‌صورت موازی در صف قرار می‌گیرند و بعد از پایان موج اول، Worker 10 خروجی‌ها را یکپارچه می‌کند.
 
-## چرا حتماً باید به v0.3.1 ارتقا بدهی؟
+## علت ارتقا از نسخه‌های قبلی
 
-کلاینت خودکار ویندوز از `POST /api/v1/computer/step` استفاده می‌کند. این مسیر در نسخه‌های ۰٫۲٫۰ و ۰٫۲٫۱ وجود ندارد. Gateway جدید در `/api/v1/config` نیز `computerUse: true` را اعلام می‌کند. بنابراین برای کنترل واقعی Studio باید این نسخه Deploy شود.
+در نسخه‌های قدیمی‌تر، ساخت پروژه فقط یک تسک Planner برای Worker 1 ثبت می‌کرد. به همین دلیل فقط Worker 1 پاسخ می‌داد و بقیه کارگرها اصلاً تسکی دریافت نمی‌کردند. نسخه ۰٫۳٫۳ endpoint مخصوص Team Run دارد و هر ده تسک را هم‌زمان ایجاد می‌کند. کلاینت Windows v0.3.8 هنگام Resume پروژه قدیمیِ تک‌کارگره، آن را به یک Team Run ده‌کارگری ارتقا می‌دهد.
 
-## متغیرهای Railway
+## مسئولیت کلیدها
 
-در Railway → Service → Variables این متغیرها را نگه دار/ثبت کن:
+| متغیر | مسئولیت |
+|---|---|
+| `GEMINI_API_KEY_1` | برنامه‌ریزی و معماری |
+| `GEMINI_API_KEY_2` | محیط، نقشه و هندسه |
+| `GEMINI_API_KEY_3` | معماری Luau و برنامه‌نویسی |
+| `GEMINI_API_KEY_4` | مکانیک‌های گیم‌پلی |
+| `GEMINI_API_KEY_5` | UI و زبان‌ها |
+| `GEMINI_API_KEY_6` | جلوه‌ها و دارایی‌های بصری |
+| `GEMINI_API_KEY_7` | اقتصاد و پیشرفت |
+| `GEMINI_API_KEY_8` | QA و تست |
+| `GEMINI_API_KEY_9` | بررسی مستقل، رفع باگ و بهینه‌سازی |
+| `GEMINI_API_KEY_10` | یکپارچه‌سازی نهایی و نیروی ذخیره |
+
+## Variables در Railway
+
+ده متغیر بالا را در Railway → Service → Variables با کلیدهای واقعی خودت ثبت کن. این مقادیر را نیز نگه دار:
 
 ```env
-GEMINI_API_KEY_1=...
-GEMINI_API_KEY_2=...
-GEMINI_API_KEY_3=...
-GEMINI_API_KEY_4=...
-GEMINI_API_KEY_5=...
-GEMINI_API_KEY_6=...
-GEMINI_API_KEY_7=...
-GEMINI_API_KEY_8=...
-GEMINI_API_KEY_9=...
-GEMINI_API_KEY_10=...
-I_GATEWAY_SECRET=همان_رمز_فعلی_کلاینت
+I_GATEWAY_SECRET=your-existing-secret
 GEMINI_MODEL=gemini-3.8-flash
 GEMINI_COMPUTER_MODEL=gemini-3.8-flash
 DATA_DIR=/data
@@ -31,33 +36,47 @@ WORKER_POLL_INTERVAL_MS=5000
 ALLOWED_ORIGINS=*
 ```
 
-`GEMINI_COMPUTER_MODEL` اختیاری است؛ اگر حذف شود از `GEMINI_MODEL` استفاده می‌شود. مدل Computer Use باید برای هر کلید انتخاب‌شده در پروژه Gemini فعال و مجاز باشد.
+`I_GATEWAY_SECRET` نام پیشنهادی است؛ Gateway برای سازگاری قبلی `APP_ACCESS_TOKEN` و `AI_GATEWAY_SECRET` را هم می‌پذیرد. اگر از قبل `APP_ACCESS_TOKEN` داری، لازم نیست رمز کلاینت را عوض کنی. Volume موجود را روی `/data` نگه دار. کلیدها را داخل ZIP یا Git قرار نده.
 
-Gateway این نام‌های Secret را با همان مقدار می‌پذیرد: `I_GATEWAY_SECRET` (پیشنهادی)، `AI_GATEWAY_SECRET` و `APP_ACCESS_TOKEN` (سازگاری قبلی). اگر Railway تو از قبل `APP_ACCESS_TOKEN` دارد، برای ارتقا می‌توانی همان را نگه داری؛ لازم نیست ۱۰ API Key را تغییر بدهی.
+**محدودیت سهمیه:** ده کلید از یک پروژه Google سهمیه آن پروژه را ده برابر نمی‌کنند. هر کارگر درخواست جداگانه‌ای می‌فرستد، اما سهمیه/Rate limit پروژه یا مدل همچنان ممکن است مشترک باشد؛ خطاهای 429 به‌صورت جدا برای هر Worker ثبت می‌شوند.
 
-کلیدهای Gemini را داخل ZIP، GitHub یا کلاینت ویندوز قرار نده. فقط در Railway Variables ثبت کن. ۱۰ کلید از یک پروژه Google سهمیه آن پروژه را ۱۰ برابر نمی‌کنند؛ این مجموعه برای تخصص‌بندی و Failover است.
+## Deploy
 
-## Deploy نسخه ۰٫۳٫۱
+1. ZIP را استخراج کن.
+2. محتویات `Railway-Gateway` را در ریشه Repository متصل به Railway جایگزین کن.
+3. ده کلید، Secret، مدل‌ها و Volume `/data` را حفظ کن.
+4. Deploy کن.
+5. `GET /health` باید `version: 0.3.3` را نشان دهد.
+6. در کلاینت Windows v0.3.8، `Test Railway Connection` باید نسخه Gateway جدید و ده Worker پیکربندی‌شده را گزارش کند.
 
-۱. ZIP را استخراج کن.
-۲. محتویات `Railway-Gateway` را در ریشه Repository متصل به Railway جایگزین کن.
-۳. Variables قبلی را حفظ کن و فقط در صورت نیاز `GEMINI_COMPUTER_MODEL` را اضافه کن.
-۴. Volume موجود را روی `/data` نگه دار؛ حذفش نکن.
-۵. Deploy مجدد انجام بده.
-۶. `/health` باید `version: 0.3.1` را نشان بدهد.
-۷. کلاینت در `/api/v1/config` وجود `computerUse: true` را بررسی خواهد کرد.
+Railway متغیر `PORT` را فراهم می‌کند؛ سرویس روی `0.0.0.0` گوش می‌دهد. برای ذخیره صف و Team Run فقط یک replica از این Gateway فایل‌محور اجرا کن.
 
-Railway `PORT` را تزریق می‌کند؛ لازم نیست دستی تنظیم شود. فقط یک replica از gateway فایل‌محور اجرا کن.
+## Team Run چگونه کار می‌کند؟
 
-## API جدید Computer Use
+1. کلاینت ابتدا snapshot پروژه را یک بار در `PUT /api/v1/workspaces/:id` ذخیره می‌کند.
+2. سپس `POST /api/v1/workspaces/:id/team-runs` ده تسک با `assignedWorkerId`های ۱ تا ۱۰ می‌سازد.
+3. Scheduler هر تسک را به API key متناظر می‌فرستد. ده درخواست مستقل با `Promise.allSettled` dispatch می‌شوند؛ وضعیت هر تسک و تعامل Gemini جداگانه ذخیره می‌شود.
+4. پس از نهایی‌شدن همه تسک‌های موج اول، Gateway یک تسک Integration برای Worker 10 ایجاد می‌کند.
+5. Worker 10 خروجی‌های تخصصی را جمع‌بندی و قرارداد اجرایی و بسته ساخت/تست را آماده می‌کند.
+6. کلاینت وضعیت Team Run را Poll می‌کند و تا پایان Integration، شروع Desktop Agent را مجاز نمی‌کند.
 
-`POST /api/v1/computer/step` با `Authorization: Bearer <secret>`، محتوای تاریخچه مدل و اسکرین‌شات را دریافت می‌کند و یک candidate شامل متن و/یا functionCall برای desktop action برمی‌گرداند. این endpoint از Computer Use دسکتاپ Gemini استفاده می‌کند، prompt-injection detection را فعال می‌کند و thinking level را با mode انتخاب می‌کند و سقف خروجی Computer Use را برای پاسخ‌های عمیق‌تر روی ۸۱۹۲ توکن تنظیم می‌کند.
+وضعیت `completed` یک تسک فقط تکمیل پاسخ Gemini را نشان می‌دهد؛ به‌معنی اجرای کد در Roblox Studio نیست. اجرای محلی، Play Solo و ذخیره Place باید توسط Windows Desktop Agent تأیید شوند.
 
-کلاینت محلی عمل را روی Studio اجرا می‌کند، اسکرین‌شات جدید می‌گیرد و نتیجه را در درخواست بعدی می‌فرستد. Gateway به‌تنهایی به ویندوز کاربر دسترسی ندارد.
+## APIهای Team Run
 
-## نقش ۱۰ کلید برای Computer Use
+- `POST /api/v1/workspaces/:id/team-runs` — ساخت موج ده‌کارگری.
+- `GET /api/v1/workspaces/:id/team-runs?id=<teamRunId>` — وضعیت موج، تسک‌ها، خروجی‌ها و نتیجه Integration.
+- `GET /api/v1/workspaces/:id/board` — وضعیت Workerها، تسک‌ها و handoffهای Workspace.
 
-Worker 10 اولویت اول Computer Use است؛ برای خطاهای قابل‌بازیابی مانند 429/502/503/504 یا کلید ردشده، کلیدهای دیگر به ترتیب امتحان می‌شوند. این مسیر یک عامل دسکتاپ ترتیبی است، نه ۱۰ عامل هم‌زمان. صف ۱۰ کارگر متخصص برای وظایف متنی و تخصصی جداگانه باقی می‌ماند.
+تمام مسیرها به `Authorization: Bearer <I_GATEWAY_SECRET>` نیاز دارند.
+
+## عیب‌یابی
+
+- `WORKER_KEY_MISSING`: متغیر `GEMINI_API_KEY_n` همان Worker ثبت نشده است.
+- `GEMINI_KEY_REJECTED`: کلید نامعتبر/غیرفعال است؛ مقدار همان متغیر را اصلاح و Deploy کن.
+- `GEMINI_RATE_LIMIT`: محدودیت Gemini؛ `retry-after` و زمان cooldown را در Diagnostics بررسی کن.
+- `GEMINI_MODEL_NOT_FOUND`: نام مدل انتخاب‌شده برای پروژه/کلید در دسترس نیست.
+- اگر فقط یک Worker فعال شد، در Gateway v0.3.3 بررسی کن پاسخ POST تیم شامل ۱۰ `assignedWorkers` با شناسه‌های ۱ تا ۱۰ باشد. در Worker Board هم `teamRunId` یکسان و `assignedWorkerId`های متمایز را بررسی کن.
 
 ## تست توسعه
 
@@ -65,4 +84,4 @@ Worker 10 اولویت اول Computer Use است؛ برای خطاهای قاب
 npm test
 ```
 
-تست‌ها از API واقعی Gemini استفاده نمی‌کنند؛ endpoint با `fetch` آزمایشی Mock می‌شود. این تست‌ها منطق درخواست و Failover را تأیید می‌کنند، نه سهمیه/دسترسی واقعی کلیدهای Gemini.
+تست Team Run با Gemini mock اجرا می‌شود و اثبات می‌کند ده کلید جداگانه فراخوانی می‌شوند و Worker 10 پس از موج اول Integration می‌کند. این تست، اعتبار واقعی کلیدهای Railway یا سهمیه زنده Gemini را اثبات نمی‌کند.

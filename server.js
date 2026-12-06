@@ -3,7 +3,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-const VERSION = '0.3.2';
+const VERSION = '0.3.3';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -322,7 +322,7 @@ async function geminiRequest(pathname, apiKey, { method = 'GET', body, timeoutMs
 }
 
 function defaultStore() {
-  return { schemaVersion: 3, tasks: {}, workerStats: {}, workspaces: {}, diagnostics: [] };
+  return { schemaVersion: 4, tasks: {}, workerStats: {}, workspaces: {}, teamRuns: {}, diagnostics: [] };
 }
 
 function recordDiagnostic(store, entry) {
@@ -387,9 +387,10 @@ function createPersistentStore(dataDir) {
     await mkdir(dataDir, { recursive: true });
     try {
       const parsed = JSON.parse(await readFile(filePath, 'utf8'));
-      if (parsed && [2, 3].includes(parsed.schemaVersion) && parsed.tasks && parsed.workerStats) {
-        state = { ...defaultStore(), ...parsed, schemaVersion: 3 };
+      if (parsed && [2, 3, 4].includes(parsed.schemaVersion) && parsed.tasks && parsed.workerStats) {
+        state = { ...defaultStore(), ...parsed, schemaVersion: 4 };
         state.workspaces ??= {};
+        state.teamRuns ??= {};
         state.diagnostics ??= [];
       }
     } catch (error) {
@@ -432,10 +433,11 @@ function busyCountsByWorker(tasks) {
   return counts;
 }
 
-export function chooseWorker({ workers, role, tasks = {}, workerStats = {}, now = Date.now(), maxConcurrency = 1, excludeIds = [] }) {
+export function chooseWorker({ workers, role, tasks = {}, workerStats = {}, now = Date.now(), maxConcurrency = 1, excludeIds = [], pinnedWorkerId = null }) {
   const pendingByRole = taskCountsByRole(tasks);
   const busyByWorker = busyCountsByWorker(tasks);
   const candidates = workers.filter(worker => {
+    if (pinnedWorkerId && worker.id !== pinnedWorkerId) return false;
     if (!worker.apiKey || excludeIds.includes(worker.id)) return false;
     const stats = workerStats[worker.id] || {};
     if (Number(stats.cooldownUntil || 0) > now || Number(stats.disabledUntil || 0) > now) return false;
@@ -478,6 +480,9 @@ function taskPublicView(task) {
     nextPollAt: task.nextPollAt || null,
     workspaceId: task.workspaceId || null,
     workspaceRevision: task.workspaceRevision || null,
+    assignedWorkerId: task.assignedWorkerId || null,
+    teamRunId: task.teamRunId || null,
+    teamStage: task.teamStage || null,
     lastError: task.lastError || task.lastPollError || null
   };
 }
@@ -550,6 +555,9 @@ function createTaskFromBody(body, store) {
     status: 'queued',
     workerId: null,
     attemptedWorkerIds: [],
+    assignedWorkerId: Number.isInteger(Number(body.assignedWorkerId)) && Number(body.assignedWorkerId) >= 1 && Number(body.assignedWorkerId) <= 10 ? Number(body.assignedWorkerId) : null,
+    teamRunId: typeof body.teamRunId === 'string' ? body.teamRunId : null,
+    teamStage: typeof body.teamStage === 'string' ? body.teamStage : null,
     failoverCount: 0,
     interactionId: null,
     model: null,
@@ -578,6 +586,7 @@ function addWorkerHandoff(store, task, outputText) {
     title: `Worker ${task.workerId || '?'} completed ${task.role}`.slice(0, 180),
     body: cleanOutput,
     taskId: task.id,
+    teamRunId: task.teamRunId || null,
     createdAt: new Date().toISOString()
   };
   workspace.handoffs.unshift(note);
@@ -585,6 +594,171 @@ function addWorkerHandoff(store, task, outputText) {
   workspace.updatedAt = note.createdAt;
   workspace.revision = Number(workspace.revision || 0) + 1;
   return note;
+}
+
+
+const TEAM_ASSIGNMENTS = [
+  { id: 1, role: 'planner', title: 'Architecture and build plan', objective: 'Define the exact game architecture, scene hierarchy, dependency order, naming contracts, milestones, and measurable acceptance criteria. Produce a short integration contract for the other nine workers. Do not consume the whole task by merely rewriting the user prompt.' },
+  { id: 2, role: 'world_builder', title: 'World and environment construction', objective: 'Design and implement the world geometry, map layout, spawn flow, platforms, environment props, and world organization. Provide a complete runnable Luau builder block scoped to a dedicated model/folder when the request calls for actual construction.' },
+  { id: 3, role: 'programmer', title: 'Core Luau architecture', objective: 'Implement shared configuration, reusable ModuleScripts, server/client boundaries, bootstrap structure, and robust Luau patterns. Avoid duplicating the world geometry or UI owned by other workers.' },
+  { id: 4, role: 'gameplay', title: 'Gameplay mechanics', objective: 'Implement the core player loop and interactions: collection, touch handling, hazards, checkpoints, objectives, and completion behavior as required by the actual game request. Provide runnable Luau implementation blocks.' },
+  { id: 5, role: 'ui', title: 'UI and localization', objective: 'Implement the player-facing HUD, menus, prompts, notifications, and centralized English/Persian localization as appropriate to the requested game. Provide runnable UI construction code and clear hierarchy contracts.' },
+  { id: 6, role: 'assets', title: 'Visual polish and built-in effects', objective: 'Create a coherent visual direction and implement feasible built-in Roblox Parts, materials, lights, particles, highlights, and decoration. Do not claim external image/model assets were generated; avoid external asset IDs unless explicitly requested.' },
+  { id: 7, role: 'economy', title: 'Progression and reward systems', objective: 'Implement only progression, score, rewards, inventory, currency, shop, or upgrade systems that are actually required or naturally appropriate to the user request. For a tiny Obby, keep this minimal (e.g. completion count/reward) and explicitly avoid inventing a shop if scope excludes it.' },
+  { id: 8, role: 'testing', title: 'QA and verification suite', objective: 'Create a concrete automated structural verification script and Play Solo acceptance checklist based on the user requirements and other workers’ planned contracts. Never state that you executed Studio tests; label scripts as ready-to-run until executed locally.' },
+  { id: 9, role: 'debugging', title: 'Independent technical review', objective: 'Independently review the user requirements, architecture constraints, Roblox API usage risks, likely Luau/runtime errors, idempotency, performance, and integration conflicts. Return specific corrections and verification steps, not generic encouragement.' },
+  { id: 10, role: 'generalist', title: 'Integration contract and final assembly', objective: 'Prepare a project integration map: exact hierarchy, script ownership, initialization order, shared names/attributes/remotes, dependency order, and how the deliverables from workers 1-9 fit together. Do not claim Studio changes. You will receive a separate final integration task after the other workers finish.' }
+];
+
+export function buildTeamWorkerPrompt({ assignment, projectName, projectPrompt, mode, gameLanguage }) {
+  const language = gameLanguage === 'fa' ? 'Persian (fa)' : 'English (en)';
+  return [
+    `TEAM ASSIGNMENT: Worker ${assignment.id} — ${assignment.title}`,
+    `PROJECT: ${String(projectName || 'Roblox Game').slice(0, 200)}`,
+    `SPECIALTY: ${assignment.role}`,
+    `YOUR OWNED DELIVERABLE: ${assignment.objective}`,
+    'You are one member of a ten-worker team. This is a real assigned work item, not a request to repeat the whole project plan.',
+    'Work independently within your ownership boundary. Use the user request as the source of truth. If a feature is explicitly out of scope, do not add it just to fill space.',
+    'Deliver concrete implementation work. When code is appropriate, provide complete, runnable Luau blocks with exact target paths and setup requirements. Do not provide only a long description or an instruction telling a human to write the code.',
+    'Keep changes isolated and compatible with the team hierarchy. Do not create a second competing copy of another worker’s subsystem. State the interfaces your work expects and exposes.',
+    'Do not claim Roblox Studio was operated, code was executed, the game was tested, or a place file was saved. Your task ends when your own deliverable and handoff are complete.',
+    'Return sections: OWNED_DELIVERABLE, IMPLEMENTATION, FILE_OR_INSTANCE_TARGETS, DEPENDENCIES, HANDOFF_TO_INTEGRATOR, ACCEPTANCE_CHECKS, RISKS.',
+    `Mode: ${String(mode || 'deep').toUpperCase()}. Work carefully and prioritize correctness over short responses.`,
+    `Player-facing language: ${language}. The app UI language is separate.`,
+    `FULL USER GAME REQUEST:\n${String(projectPrompt || '').slice(0, 24000)}`
+  ].join('\n\n');
+}
+
+function teamRunPublicView(store, run) {
+  const tasks = (run.taskIds || []).map(id => store.state.tasks[id]).filter(Boolean);
+  return {
+    id: run.id,
+    workspaceId: run.workspaceId,
+    status: run.status,
+    stage: run.stage,
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    completedAt: run.completedAt || null,
+    taskCount: tasks.length,
+    completedTasks: tasks.filter(task => task.status === 'completed').length,
+    failedTasks: tasks.filter(task => task.status === 'failed' || task.status === 'cancelled').length,
+    taskIds: [...(run.taskIds || [])],
+    integrationTaskId: run.integrationTaskId || null,
+    tasks: tasks.map(task => ({ ...taskPublicView(task), outputText: task.outputText ? String(task.outputText).slice(0, 3200) : null })),
+    finalOutputText: run.finalOutputText ? String(run.finalOutputText).slice(0, 42000) : null,
+    error: run.error || null
+  };
+}
+
+function createTeamRun(store, workspaceId, body, workers = getConfiguredWorkers()) {
+  const workspace = store.state.workspaces?.[workspaceId];
+  if (!workspace) throw Object.assign(new Error(`Worker workspace '${workspaceId}' was not uploaded yet.`), { statusCode: 404, code: 'WORKSPACE_NOT_FOUND' });
+  const projectPrompt = cleanText(body.prompt || workspace.projectPrompt, 'team prompt', MAX_PROMPT_CHARS, true);
+  const mode = normaliseMode(body.mode || workspace.thinkingMode);
+  const gameLanguage = normaliseLanguage(body.gameLanguage || workspace.gameLanguage);
+  const teamRunId = `team_${randomUUID()}`;
+  const configuredById = new Map(workers.map(worker => [worker.id, worker]));
+  const run = {
+    id: teamRunId,
+    workspaceId,
+    projectName: workspace.name || workspaceId,
+    projectPrompt,
+    mode,
+    gameLanguage,
+    stage: 'parallel',
+    status: 'running',
+    taskIds: [],
+    parallelTaskIds: [],
+    integrationTaskId: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    completedAt: null
+  };
+  store.state.teamRuns ??= {};
+  store.state.teamRuns[teamRunId] = run;
+
+  for (const assignment of TEAM_ASSIGNMENTS) {
+    const task = createTaskFromBody({
+      workspaceId,
+      role: assignment.role,
+      taskType: 'plan',
+      prompt: buildTeamWorkerPrompt({ assignment, projectName: run.projectName, projectPrompt, mode, gameLanguage }),
+      mode,
+      gameLanguage,
+      priority: assignment.id === 1 ? 10 : 8,
+      assignedWorkerId: assignment.id,
+      teamRunId,
+      teamStage: 'parallel'
+    }, store);
+    const worker = configuredById.get(assignment.id);
+    if (!worker?.apiKey) {
+      task.status = 'failed';
+      task.error = `${worker?.envKey || `GEMINI_API_KEY_${assignment.id}`} is not configured.`;
+      task.updatedAt = new Date().toISOString();
+      recordDiagnostic(store, { route: 'POST /api/v1/workspaces/:id/team-runs', stage: 'team-worker-config', code: 'WORKER_KEY_MISSING', status: 503, message: task.error, taskId: task.id, workerId: assignment.id, workspaceId });
+    }
+    store.state.tasks[task.id] = task;
+    run.taskIds.push(task.id);
+    run.parallelTaskIds.push(task.id);
+  }
+  run.updatedAt = new Date().toISOString();
+  return run;
+}
+
+async function advanceTeamRuns(store, workersProvider) {
+  let changed = false;
+  for (const run of Object.values(store.state.teamRuns || {})) {
+    if (run.status !== 'running') continue;
+    const parallel = (run.parallelTaskIds || []).map(id => store.state.tasks[id]).filter(Boolean);
+    if (run.stage === 'parallel' && parallel.length && parallel.every(task => FINAL_TASK_STATES.has(task.status))) {
+      const summaries = parallel.map(task => {
+        const body = task.status === 'completed'
+          ? String(task.outputText || '(worker returned no text)').slice(0, 2500)
+          : `WORKER FAILED: ${String(task.error || task.lastError || task.status).slice(0, 700)}`;
+        return `\n===== WORKER ${task.workerId || task.assignedWorkerId || '?'} / ${task.role} / ${task.status} =====\n${body}`;
+      }).join('\n');
+      const integrationWorker = workersProvider().find(worker => worker.id === 10);
+      const integrationTask = createTaskFromBody({
+        workspaceId: run.workspaceId,
+        role: 'generalist',
+        taskType: 'continue',
+        prompt: [
+          'FINAL TEAM INTEGRATION: combine the completed specialist deliverables below into one coherent, ordered Roblox Studio build package.',
+          'Resolve naming and hierarchy conflicts, remove duplicate implementations, preserve the original game scope, identify exact script destinations and execution order, and provide one clear first implementation step for the local Studio agent.',
+          'Do not merely repeat the handoff summaries. Produce an actionable integrated deliverable with complete runnable Luau blocks where practical, plus a verification script and known limitations.',
+          'Never claim code was run in Roblox Studio. Mark all generated code CODE_READY_NOT_EXECUTED until the Windows desktop agent confirms execution.',
+          `ORIGINAL PROJECT REQUEST:\n${String(run.projectPrompt || '').slice(0, 12000)}`,
+          `SPECIALIST OUTPUTS:${summaries}`
+        ].join('\n\n'),
+        projectContext: `Shared workspace: ${run.projectName}\nRevision: ${store.state.workspaces?.[run.workspaceId]?.revision || 0}\nAll ten specialist outputs are included in this integration task.`,
+        mode: run.mode,
+        gameLanguage: run.gameLanguage,
+        priority: 10,
+        assignedWorkerId: integrationWorker?.apiKey ? 10 : null,
+        teamRunId: run.id,
+        teamStage: 'integration'
+      }, store);
+      store.state.tasks[integrationTask.id] = integrationTask;
+      run.taskIds.push(integrationTask.id);
+      run.integrationTaskId = integrationTask.id;
+      run.stage = 'integration';
+      run.updatedAt = new Date().toISOString();
+      changed = true;
+    } else if (run.stage === 'integration' && run.integrationTaskId) {
+      const task = store.state.tasks[run.integrationTaskId];
+      if (task && FINAL_TASK_STATES.has(task.status)) {
+        run.status = task.status === 'completed' ? 'completed' : 'failed';
+        run.stage = 'finished';
+        run.completedAt = new Date().toISOString();
+        run.updatedAt = run.completedAt;
+        run.finalOutputText = task.outputText || null;
+        run.error = task.status === 'completed' ? null : (task.error || task.lastError || 'Integration worker failed.');
+        changed = true;
+      }
+    }
+  }
+  if (changed) await store.save();
+  return changed;
 }
 
 function createScheduler(store, options = {}) {
@@ -650,6 +824,7 @@ function createScheduler(store, options = {}) {
       const configuredCount = workersProvider().filter(w => w.apiKey).length;
       const canFailover = task.failoverCount <= MAX_FAILOVERS && task.attemptedWorkerIds.length < configuredCount;
       if (canFailover) {
+        task.assignedWorkerId = null; // after the requested worker fails, permit an idle healthy worker to borrow this task
         task.status = 'queued';
       } else {
         task.status = 'failed';
@@ -722,11 +897,13 @@ function createScheduler(store, options = {}) {
       const workersById = new Map(workers.map(worker => [worker.id, worker]));
       const now = Date.now();
       const active = Object.values(store.state.tasks).filter(task => task.status === 'in_progress' && task.interactionId && (!task.nextPollAt || Date.parse(task.nextPollAt) <= now));
-      for (const task of active) await pollTask(task, workersById);
+      // Poll independent Gemini interactions concurrently; each task owns its own API key and result state.
+      await Promise.allSettled(active.map(task => pollTask(task, workersById)));
 
       const pending = Object.values(store.state.tasks)
         .filter(task => task.status === 'queued')
         .sort((a, b) => b.priority - a.priority || a.createdAt.localeCompare(b.createdAt));
+      const dispatches = [];
       for (const task of pending) {
         const currentWorkers = workersProvider();
         const worker = chooseWorker({
@@ -736,11 +913,16 @@ function createScheduler(store, options = {}) {
           workerStats: store.state.workerStats,
           now: Date.now(),
           maxConcurrency,
-          excludeIds: task.attemptedWorkerIds || []
+          excludeIds: task.attemptedWorkerIds || [],
+          pinnedWorkerId: task.assignedWorkerId || null
         });
         if (!worker) continue;
-        await startQueuedTask(task, worker);
+        // startQueuedTask marks the worker busy synchronously before its first await,
+        // so the next task cannot accidentally claim the same worker slot.
+        dispatches.push(startQueuedTask(task, worker));
       }
+      await Promise.allSettled(dispatches);
+      await advanceTeamRuns(store, workersProvider);
     } catch (error) {
       console.error(`[gateway] scheduler error: ${safeError(error)}`);
     } finally {
@@ -797,6 +979,7 @@ function buildWorkerBoard(store, workspaceId, workers) {
     ok: true,
     workspace: workspaceId ? workspacePublicView(store.state.workspaces?.[workspaceId]) : null,
     handoffs: workspaceId ? (store.state.workspaces?.[workspaceId]?.handoffs || []).slice(0, 8).map(item => ({ ...item, body: String(item.body || '').slice(0, 900) })) : [],
+    teamRuns: Object.values(store.state.teamRuns || {}).filter(run => !workspaceId || run.workspaceId === workspaceId).slice(-10).map(run => teamRunPublicView(store, run)),
     workers: workerViews.map(worker => ({
       ...worker,
       tasks: tasks.filter(task => task.workerId === worker.id).slice(0, 8)
@@ -897,6 +1080,8 @@ export function createAppServer(options = {}) {
           computerUse: true,
           computerModel: process.env.GEMINI_COMPUTER_MODEL || process.env.GEMINI_MODEL || DEFAULT_MODEL,
           workerWorkspaceBridge: true,
+          parallelTenWorkerTeams: true,
+          teamRunOrchestration: true,
           structuredDiagnostics: true,
           workspaceContextLimit: MAX_WORKSPACE_CONTEXT_CHARS,
         });
@@ -937,7 +1122,7 @@ export function createAppServer(options = {}) {
         return;
       }
 
-      const workspaceMatch = /^\/api\/v1\/workspaces\/([a-z0-9][a-z0-9-]{0,59})(?:\/(board|tasks|handoffs))?$/.exec(url.pathname);
+      const workspaceMatch = /^\/api\/v1\/workspaces\/([a-z0-9][a-z0-9-]{0,59})(?:\/(board|tasks|handoffs|team-runs))?$/.exec(url.pathname);
       if (workspaceMatch) {
         const workspaceId = decodeURIComponent(workspaceMatch[1]);
         const child = workspaceMatch[2] || '';
@@ -991,6 +1176,40 @@ export function createAppServer(options = {}) {
           await store.save();
           if (options.startScheduler !== false) void scheduler.pump();
           json(res, 202, { ok: true, taskId: task.id, status: task.status, role: task.role, workspaceId, workspaceRevision: task.workspaceRevision, message: 'Task queued in the shared worker workspace.', createdAt: task.createdAt });
+          return;
+        }
+        if (child === 'team-runs' && req.method === 'POST') {
+          req.gatewayStage = 'team-run-create';
+          const body = await readBody(req);
+          const workers = getConfiguredWorkers();
+          if (!workers.some(worker => worker.apiKey)) {
+            const item = recordDiagnostic(store, { requestId: req.gatewayRequestId, route: `${req.method} ${url.pathname}`, stage: 'team-worker-dispatch', code: 'NO_WORKERS_CONFIGURED', status: 503, message: 'No Gemini worker API keys are configured.', workspaceId });
+            await store.save();
+            json(res, 503, { ok: false, error: 'NO_WORKERS_CONFIGURED', code: 'NO_WORKERS_CONFIGURED', message: 'No Gemini worker API keys are configured.', requestId: req.gatewayRequestId, stage: 'team-worker-dispatch', hint: item.hint });
+            return;
+          }
+          const run = createTeamRun(store, workspaceId, body, workers);
+          await store.save();
+          if (options.startScheduler !== false) void scheduler.pump();
+          json(res, 202, {
+            ok: true,
+            teamRunId: run.id,
+            workspaceId,
+            status: run.status,
+            stage: run.stage,
+            assignedWorkers: run.taskIds.map(id => {
+              const task = store.state.tasks[id];
+              return { taskId: task.id, role: task.role, assignedWorkerId: task.assignedWorkerId, status: task.status };
+            }),
+            message: 'Ten specialist tasks were created for parallel dispatch. The integrator will run automatically after the first wave finishes.'
+          });
+          return;
+        }
+        if (child === 'team-runs' && req.method === 'GET') {
+          const teamRunId = url.searchParams.get('id');
+          const run = teamRunId ? store.state.teamRuns?.[teamRunId] : null;
+          if (!run || run.workspaceId !== workspaceId) { json(res, 404, { ok: false, error: 'TEAM_RUN_NOT_FOUND', message: 'Team run not found.' }); return; }
+          json(res, 200, { ok: true, teamRun: teamRunPublicView(store, run) });
           return;
         }
         if (child === 'handoffs' && req.method === 'POST') {

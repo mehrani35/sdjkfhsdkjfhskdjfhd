@@ -1,9 +1,9 @@
 {
   "name": "mehran-ai-builder-railway-gateway",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
-  "description": "Railway Gemini gateway with shared ten-worker project workspace and structured diagnostics",
+  "description": "Railway Gemini gateway with coordinated parallel ten-worker project teams, shared workspace and structured diagnostics",
   "engines": {
     "node": ">=20"
   },

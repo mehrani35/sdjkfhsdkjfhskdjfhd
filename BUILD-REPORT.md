@@ -1,6 +1,13 @@
-# Railway Gateway v0.3.2 Build Report
+# Railway Gateway v0.3.3 Build Report
 
-- `node --check server.js`: passed
-- `npm test`: 14/14 passed.
-- Includes ten Gemini worker slots (`GEMINI_API_KEY_1` ... `GEMINI_API_KEY_10`), elastic specialist borrowing, persistent workspace sync, task scheduling by `workspaceId`, automatic worker handoffs, project-scoped worker board, structured diagnostics, and specific recovery hints for common API failures including HTTP 413, 401, 429, model errors, and upstream failures.
-- Live Gemini API calls and live Railway deployment were not performed in this build environment.
+- `node --check server.js`: passed.
+- `npm test`: 16/16 passed.
+- Added coordinated Team Run creation with ten pinned specialist tasks.
+- Scheduler dispatches independent tasks concurrently; worker identity is pinned to each requested API key until failover is needed.
+- Worker 10 receives a second-stage integration task after the first ten tasks reach final states.
+- Shared workspace, handoffs, persistent task state, Computer Use endpoint, and structured diagnostics are retained.
+- Team Run status route returns all task states and final integration output.
+
+## Verification limits
+
+The team orchestration test uses mocked Gemini Interactions. It verifies all ten key slots are called separately and that Worker 10 integrates the first-wave outputs. It does not prove that live Railway variables contain valid keys, that shared Google project quotas allow ten simultaneous requests, or that Roblox Studio execution succeeds.

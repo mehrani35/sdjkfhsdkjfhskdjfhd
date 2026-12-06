@@ -8,6 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import {
   buildComputerUseRequest,
   buildTaskInput,
+  buildTeamWorkerPrompt,
   chooseWorker,
   createAppServer,
   getConfiguredWorkers,
@@ -32,6 +33,17 @@ function setTenKeys() {
   assert.match(prompt, /Never claim you operated Roblox Studio/i);
   assert.match(prompt, /English \(en\)/);
   assert.match(prompt, /lead game planner and architect/i);
+});
+
+test('team worker prompt gives each specialty a bounded implementation assignment', () => {
+  const prompt = buildTeamWorkerPrompt({
+    assignment: { id: 2, role: 'world_builder', title: 'World construction', objective: 'Build the actual environment geometry.' },
+    projectName: 'Tiny Obby', projectPrompt: 'Build a five platform obby.', mode: 'deep', gameLanguage: 'en'
+  });
+  assert.match(prompt, /Worker 2/);
+  assert.match(prompt, /actual environment geometry/i);
+  assert.match(prompt, /complete, runnable Luau blocks/i);
+  assert.match(prompt, /Do not claim Roblox Studio was operated/i);
 });
 
 test('Persian mode is applied to in-game text only', () => {
@@ -354,6 +366,94 @@ test('shared worker workspace synchronizes project context, tasks, handoffs and 
   assert.equal(board.data.handoffs.length, 1);
   assert.equal(board.data.workers.length, 10);
   assert.equal(board.data.workers[1].tasks.length, 1);
+});
+
+test('team run dispatches all ten workers in parallel and Worker 10 integrates their handoffs', async t => {
+  restoreEnv();
+  process.env.I_GATEWAY_SECRET = 'team-run-test-secret';
+  for (let i = 1; i <= 10; i++) process.env[`GEMINI_API_KEY_${i}`] = `team-worker-key-${i}`;
+  process.env.GEMINI_MODEL = 'gemini-team-test';
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mehran-team-run-'));
+  t.after(async () => { await rm(dataDir, { recursive: true, force: true }); restoreEnv(); });
+
+  const originalFetch = globalThis.fetch;
+  const submitted = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const apiKey = options.headers['x-goog-api-key'];
+    const workerId = Number(String(apiKey).match(/key-(\d+)$/)?.[1] || 0);
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      submitted.push({ workerId, body });
+      return new Response(JSON.stringify({ id: `team_interaction_${workerId}`, status: 'in_progress', model: body.model }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      id: `team_interaction_${workerId}`, status: 'completed', model: 'gemini-team-test',
+      steps: [{ type: 'model_output', content: [{ type: 'text', text: `Worker ${workerId} completed a concrete deliverable with Luau code and handoff.` }] }]
+    }), { status: 200 });
+  };
+
+  const server = createAppServer({ dataDir, startScheduler: false, maxConcurrency: 1 });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); globalThis.fetch = originalFetch; });
+  const port = server.address().port;
+  const request = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, method, path: urlPath, headers: {
+      authorization: 'Bearer team-run-test-secret', ...(body !== undefined ? { 'content-type': 'application/json' } : {})
+    } }, res => {
+      let raw = ''; res.setEncoding('utf8'); res.on('data', chunk => raw += chunk); res.on('end', () => resolve({ status: res.statusCode, data: JSON.parse(raw) }));
+    });
+    req.on('error', reject); if (body !== undefined) req.end(JSON.stringify(body)); else req.end();
+  });
+
+  const workspaceId = 'tiny-obby-team';
+  const upload = await request('PUT', `/api/v1/workspaces/${workspaceId}`, {
+    name: 'Tiny Obby', summary: 'A beginner obstacle course.', projectPrompt: 'Build a five platform obby.',
+    context: 'Existing local project checkpoint: clean Baseplate.', gameLanguage: 'en', thinkingMode: 'deep'
+  });
+  assert.equal(upload.status, 200);
+
+  const started = await request('POST', `/api/v1/workspaces/${workspaceId}/team-runs`, {
+    prompt: 'Build a complete beginner Tiny Obby with five platforms, spawn and finish.', mode: 'deep', gameLanguage: 'en'
+  });
+  assert.equal(started.status, 202);
+  assert.equal(started.data.assignedWorkers.length, 10);
+  assert.deepEqual(started.data.assignedWorkers.map(item => item.assignedWorkerId), [1,2,3,4,5,6,7,8,9,10]);
+
+  await server.gateway.scheduler.pump();
+  assert.equal(submitted.length, 10, 'all ten worker interactions should be submitted during the same scheduler pump');
+  assert.deepEqual(submitted.map(item => item.workerId).sort((a,b) => a-b), [1,2,3,4,5,6,7,8,9,10]);
+  for (let id = 1; id <= 10; id++) {
+    const task = Object.values(server.gateway.store.state.tasks).find(item => item.assignedWorkerId === id && item.teamStage === 'parallel');
+    assert.equal(task.status, 'in_progress');
+    assert.equal(task.workerId, id);
+  }
+
+  for (const task of Object.values(server.gateway.store.state.tasks)) task.nextPollAt = new Date(Date.now() - 1000).toISOString();
+  await server.gateway.scheduler.pump();
+  const batch = server.gateway.store.state.teamRuns[started.data.teamRunId];
+  assert.equal(batch.stage, 'integration');
+  assert.ok(batch.integrationTaskId, 'Worker 10 integration task should be created after the parallel wave');
+  assert.equal(Object.keys(server.gateway.store.state.tasks).length, 11);
+
+  await server.gateway.scheduler.pump();
+  const integrationTask = server.gateway.store.state.tasks[batch.integrationTaskId];
+  assert.equal(integrationTask.status, 'in_progress');
+  assert.equal(integrationTask.workerId, 10);
+  assert.equal(submitted.length, 11);
+  assert.equal(submitted.at(-1).workerId, 10);
+  assert.match(submitted.at(-1).body.input, /WORKER 1 \/ planner/i);
+  assert.match(submitted.at(-1).body.input, /WORKER 9 \/ debugging/i);
+
+  integrationTask.nextPollAt = new Date(Date.now() - 1000).toISOString();
+  await server.gateway.scheduler.pump();
+  assert.equal(batch.status, 'completed');
+  assert.equal(batch.stage, 'finished');
+  assert.match(batch.finalOutputText, /Worker 10 completed a concrete deliverable/);
+
+  const teamStatus = await request('GET', `/api/v1/workspaces/${workspaceId}/team-runs?id=${encodeURIComponent(batch.id)}`);
+  assert.equal(teamStatus.status, 200);
+  assert.equal(teamStatus.data.teamRun.status, 'completed');
+  assert.equal(teamStatus.data.teamRun.completedTasks, 11);
 });
 
 test('oversized workspace context returns a structured 413 diagnostic with recovery hint', async t => {
