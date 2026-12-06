@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
 import {
+  buildComputerUseRequest,
   buildTaskInput,
   chooseWorker,
   createAppServer,
@@ -183,4 +184,73 @@ test('gateway secret accepts preferred and backwards-compatible variable names',
   assert.equal(resolveGatewaySecret({ I_GATEWAY_SECRET: 'new-secret', APP_ACCESS_TOKEN: 'legacy' }), 'new-secret');
   assert.equal(resolveGatewaySecret({ AI_GATEWAY_SECRET: 'ai-secret' }), 'ai-secret');
   assert.equal(resolveGatewaySecret({ APP_ACCESS_TOKEN: 'legacy' }), 'legacy');
+});
+
+
+test('Computer Use request targets the Windows desktop with prompt-injection detection and high thinking', () => {
+  const request = buildComputerUseRequest([
+    { role: 'user', parts: [{ text: 'Build and test a small Roblox game.' }, { inlineData: { mimeType: 'image/jpeg', data: 'AA==' } }] }
+  ], 'ultra');
+  assert.equal(request.tools[0].computer_use.environment, 'ENVIRONMENT_DESKTOP');
+  assert.equal(request.tools[0].computer_use.enable_prompt_injection_detection, true);
+  assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, 'HIGH');
+  assert.equal(request.generationConfig.maxOutputTokens, 4096);
+  assert.equal(request.contents[0].parts[1].inlineData.mimeType, 'image/jpeg');
+});
+
+test('Computer Use endpoint sends the screen context to the reserve Worker 10 and returns a desktop action', async t => {
+  restoreEnv();
+  for (let i = 1; i <= 10; i++) delete process.env[`GEMINI_API_KEY_${i}`];
+  process.env.APP_ACCESS_TOKEN = 'computer-test-secret';
+  process.env.GEMINI_API_KEY_10 = 'computer-worker-10-key';
+  process.env.GEMINI_MODEL = 'gemini-3.8-flash';
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'mehran-computer-use-test-'));
+  t.after(async () => { await rm(dataDir, { recursive: true, force: true }); restoreEnv(); });
+
+  const originalFetch = globalThis.fetch;
+  let capturedRequest = null;
+  globalThis.fetch = async (url, options = {}) => {
+    assert.match(String(url), /models\/gemini-3\.8-flash:generateContent/);
+    assert.equal(options.headers['x-goog-api-key'], 'computer-worker-10-key');
+    capturedRequest = JSON.parse(options.body);
+    return new Response(JSON.stringify({
+      candidates: [{
+        content: { role: 'model', parts: [{ functionCall: { name: 'click', args: { x: 420, y: 310, intent: 'Focus the Roblox Studio viewport.' }, id: 'computer-call-1' } }] },
+        finishReason: 'STOP'
+      }],
+      usageMetadata: { promptTokenCount: 123, candidatesTokenCount: 8, totalTokenCount: 131 }
+    }), { status: 200 });
+  };
+
+  const server = createAppServer({ dataDir, startScheduler: false, pollIntervalMs: 1000 });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); globalThis.fetch = originalFetch; });
+  const port = server.address().port;
+  const request = (method, urlPath, { headers = {}, body } = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, method, path: urlPath, headers: {
+      ...(body ? { 'content-type': 'application/json' } : {}), ...headers
+    } }, res => {
+      let raw = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => raw += chunk);
+      res.on('end', () => resolve({ status: res.statusCode, data: JSON.parse(raw) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  const headers = { authorization: 'Bearer computer-test-secret' };
+  const contents = [{ role: 'user', parts: [
+    { text: 'Build a simple obby in Roblox Studio. Use the screenshot and perform the next UI action.' },
+    { inlineData: { mimeType: 'image/jpeg', data: 'AA==' } }
+  ] }];
+  const result = await request('POST', '/api/v1/computer/step', { headers, body: { contents, mode: 'ultra' } });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.workerId, 10);
+  assert.equal(result.data.model, 'gemini-3.8-flash');
+  assert.equal(result.data.candidate.content.parts[0].functionCall.name, 'click');
+  assert.equal(capturedRequest.tools[0].computer_use.environment, 'ENVIRONMENT_DESKTOP');
+  assert.equal(capturedRequest.generationConfig.thinkingConfig.thinkingLevel, 'HIGH');
+  assert.equal(capturedRequest.contents[0].parts[1].inlineData.data, 'AA==');
 });

@@ -3,13 +3,13 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-const VERSION = '0.2.1';
+const VERSION = '0.3.0';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const GEMINI_REVISION = '2026-05-20';
 const DEFAULT_MODEL = 'gemini-3.8-flash';
-const MAX_BODY_BYTES = 256 * 1024;
+const MAX_BODY_BYTES = 6 * 1024 * 1024;
 const MAX_PROMPT_CHARS = 30_000;
 const MAX_CONTEXT_CHARS = 45_000;
 const ACTIVE_TASK_STATES = new Set(['starting', 'in_progress']);
@@ -172,6 +172,39 @@ export function getConfiguredWorkers(env = process.env) {
   }));
 }
 
+
+export function buildComputerUseRequest(contents, mode = 'deep') {
+  const thinkingLevel = mode === 'quick' ? 'LOW' : mode === 'normal' ? 'MEDIUM' : 'HIGH';
+  return {
+    contents,
+    tools: [{
+      computer_use: {
+        environment: 'ENVIRONMENT_DESKTOP',
+        enable_prompt_injection_detection: true
+      }
+    }],
+    generationConfig: {
+      thinkingConfig: { thinkingLevel },
+      maxOutputTokens: 4096
+    }
+  };
+}
+
+export function extractComputerCandidate(response) {
+  const candidate = response?.candidates?.[0];
+  if (!candidate?.content || !Array.isArray(candidate.content.parts)) {
+    const reason = response?.promptFeedback?.blockReason || response?.candidates?.[0]?.finishReason || 'NO_CANDIDATE';
+    throw Object.assign(new Error(`Gemini Computer Use returned no usable candidate (${reason}).`), { statusCode: 502, code: 'COMPUTER_USE_EMPTY_RESPONSE' });
+  }
+  return candidate;
+}
+
+function computerWorkerOrder(workers) {
+  const configured = workers.filter(worker => worker.apiKey);
+  const reserve = configured.find(worker => worker.id === 10);
+  return [...(reserve ? [reserve] : []), ...configured.filter(worker => worker.id !== 10)];
+}
+
 export function buildTaskInput({ taskType, prompt, mode, gameLanguage, projectContext, role = 'planner', workerId = null }) {
   const modeGuidance = {
     quick: 'Use a compact plan. Do not skip correctness checks for actions you propose.',
@@ -194,6 +227,10 @@ export function buildTaskInput({ taskType, prompt, mode, gameLanguage, projectCo
     specialty,
     'Collaborate through explicit handoff notes. Do not silently redefine another worker\'s subsystem. Point out dependencies and conflicts.',
     'Your job is to create actionable, testable work for a Roblox game implemented with Luau.',
+    'IMPLEMENTATION REQUIREMENT: when the assigned task asks you to build or change the game, provide complete runnable Luau code in fenced ```luau code blocks. The first implementation block must be executable from the Roblox Studio Command Bar in Edit mode. If useful, provide a separate fenced Luau verification script after the implementation script.',
+    'Do not return only a plan, pseudo-code, or a handoff saying that a desktop agent should execute the code. The Windows client has an explicit reviewed execution action that can send your Luau block to Studio.',
+    'Keep changes scoped to a clearly named Model or Folder. Never clear Workspace, delete unrelated instances, or overwrite existing projects wholesale. Make reruns safe by replacing only the named model you own.',
+    'AI response completion means CODE_READY_NOT_EXECUTED. Never describe the game as built, changed, or tested until the local Studio execution marker and any requested verification evidence are received.',
     'Never claim you operated Roblox Studio, changed files, ran a playtest, or verified a feature unless an external desktop agent has actually reported that result.',
     'Do not expose private chain-of-thought. Provide concise decisions, assumptions, plans, task status, and verification criteria instead.',
     `Mode: ${mode.toUpperCase()}. ${modeGuidance}`,
@@ -647,7 +684,9 @@ export function createAppServer(options = {}) {
           supportedModes: ['quick', 'normal', 'deep', 'ultra'],
           supportedGameLanguages: ['en', 'fa'],
           backgroundTasks: true,
-          persistentQueue: true
+          persistentQueue: true,
+          computerUse: true,
+          computerModel: process.env.GEMINI_COMPUTER_MODEL || process.env.GEMINI_MODEL || DEFAULT_MODEL
         });
         return;
       }
@@ -668,6 +707,55 @@ export function createAppServer(options = {}) {
             needsKey: views.filter(w => w.status === 'needs_key').length,
             queuedTasks: Object.values(store.state.tasks).filter(t => t.status === 'queued').length
           }
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/v1/computer/step') {
+        const body = await readBody(req);
+        if (!Array.isArray(body.contents) || body.contents.length < 1 || body.contents.length > 32) {
+          json(res, 400, { ok: false, error: 'INVALID_COMPUTER_CONTENTS', message: 'Computer Use contents must be an array with 1 to 32 entries.' });
+          return;
+        }
+        const contentsBytes = Buffer.byteLength(JSON.stringify(body.contents));
+        if (contentsBytes > 5 * 1024 * 1024) {
+          json(res, 413, { ok: false, error: 'COMPUTER_CONTEXT_TOO_LARGE', message: 'Computer Use conversation is too large. Start a fresh session or reduce retained screenshots.' });
+          return;
+        }
+        const workers = computerWorkerOrder(getConfiguredWorkers());
+        if (!workers.length) {
+          json(res, 503, { ok: false, error: 'NO_WORKERS_CONFIGURED', message: 'Set at least GEMINI_API_KEY_10 or another GEMINI_API_KEY_n in Railway Variables.' });
+          return;
+        }
+        const mode = normaliseMode(body.mode);
+        let lastError = null;
+        let chosen = null;
+        let result = null;
+        for (const worker of workers) {
+          const model = (process.env.GEMINI_COMPUTER_MODEL || worker.model || process.env.GEMINI_MODEL || DEFAULT_MODEL).trim();
+          try {
+            result = await geminiRequest(`/models/${encodeURIComponent(model)}:generateContent`, worker.apiKey, {
+              method: 'POST',
+              body: buildComputerUseRequest(body.contents, mode),
+              timeoutMs: 180_000
+            });
+            chosen = { workerId: worker.id, workerLabel: worker.label, model };
+            break;
+          } catch (error) {
+            lastError = error;
+            const retryable = [429, 502, 503, 504].includes(error.statusCode) || error.code === 'GEMINI_KEY_REJECTED';
+            if (!retryable) throw error;
+          }
+        }
+        if (!result || !chosen) throw lastError || new Error('No configured worker could serve the Computer Use step.');
+        const candidate = extractComputerCandidate(result);
+        json(res, 200, {
+          ok: true,
+          ...chosen,
+          candidate,
+          finishReason: candidate.finishReason || null,
+          usageMetadata: result.usageMetadata || null,
+          promptFeedback: result.promptFeedback || null
         });
         return;
       }
